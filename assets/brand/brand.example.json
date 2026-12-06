@@ -1,0 +1,8 @@
+{
+  "title": "TUCKFEED",
+  "accent_rgb": [40, 224, 248],
+  "socials": [
+    { "platform": "x", "handle": "@yourhandle" },
+    { "platform": "instagram", "handle": "@yourhandle" }
+  ]
+}
