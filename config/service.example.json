@@ -1,0 +1,14 @@
+{
+  "targets": [
+    {
+      "name": "Kick",
+      "server": "rtmps://fa723fc1b171.global-contribute.live-video.net/app",
+      "key": "sk_us-west-2_REPLACE_WITH_YOUR_KICK_KEY"
+    },
+    {
+      "name": "YouTube",
+      "server": "rtmps://a.rtmps.youtube.com/live2",
+      "key": "REPLACE_WITH_YOUR_YOUTUBE_STREAM_KEY"
+    }
+  ]
+}

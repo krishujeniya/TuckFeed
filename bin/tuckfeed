@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+PROJECT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
+BIN="${PROJECT_DIR}/target/release/tuckfeed"
+
+if [[ ! -x "${BIN}" ]]; then
+    echo "[error] Missing release binary (${BIN}); run 'make build' inside ${PROJECT_DIR}" >&2
+    exit 1
+fi
+
+exec "${BIN}" "$@"

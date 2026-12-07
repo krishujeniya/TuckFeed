@@ -1,0 +1,33 @@
+# Rust build artifacts
+target/
+
+# Secrets & local runtime credentials
+.env
+.env.*
+config/local/
+*.key
+*.pem
+
+# Dynamically generated slates, banners, and locks
+assets/generated/
+assets/test_img/
+*.lock
+!Cargo.lock
+
+# Editor / Agent metadata
+GEMINI.md
+AGENTS.md
+CLAUDE.md
+COPILOT.md
+.agents/
+.claude/
+.codex/
+.cursor/
+.cursorrules
+.windsurfrules
+.roo/
+.cline/
+.aider*
+.pi/
+.hermes/
+skills-lock.json

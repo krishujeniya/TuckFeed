@@ -1,0 +1,1398 @@
+use crate::config::{
+    ALLOWED_ENCODERS, ALLOWED_FIT_MODES, ALLOWED_RESOLUTIONS, DEFAULT_CA_FILE, DEFAULT_CAM_DEVICE,
+    DEFAULT_VAAPI_DEVICE, Result, SCENE_COMING_SOON, SCENE_INTRO, SCENE_LIVE, SCENE_OUTRO,
+    SCENE_WINDOW, SelectableWindow, StreamOptions, StreamTarget, TuckError, config_dir,
+    default_ad_dir, display_regex, generated_assets_dir, load_stream_targets, redact_secrets,
+    resolve_default_config_path,
+};
+use crate::feeder::WindowPipeFeeder;
+use crate::pipeline::{
+    FfmpegBuildInput, InstanceLock, PreflightResult, apply_pdeathsig_pre_exec,
+    build_ffmpeg_command, build_ffmpeg_env, build_scrcpy_command, default_bitrate_kbps,
+    resolve_stream_resolution, run_preflight, terminate_child,
+};
+use crate::x11::{
+    ScenePolicyInput, WindowInspector, X11Inspector, detect_x11_screen_size, evaluate_scene_policy,
+};
+use crate::zmq_ctrl::{SceneController, ZmqFilterController};
+use clap::{Parser, ValueEnum};
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::fs;
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static GLOBAL_IMMEDIATE_STOP: AtomicBool = AtomicBool::new(false);
+static GLOBAL_GRACEFUL_QUIT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_posix_signal(sig: libc::c_int) {
+    if sig == libc::SIGUSR1 {
+        GLOBAL_GRACEFUL_QUIT.store(true, Ordering::SeqCst);
+    } else {
+        GLOBAL_IMMEDIATE_STOP.store(true, Ordering::SeqCst);
+    }
+}
+
+struct SignalGuard;
+
+impl SignalGuard {
+    fn install() -> Self {
+        GLOBAL_IMMEDIATE_STOP.store(false, Ordering::SeqCst);
+        GLOBAL_GRACEFUL_QUIT.store(false, Ordering::SeqCst);
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_posix_signal as *const () as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+        }
+        Self
+    }
+}
+
+pub struct KeyListener {
+    stopping: Arc<AtomicBool>,
+    fd: Option<i32>,
+    old_termios: Option<libc::termios>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl KeyListener {
+    pub fn start_with_fd(stopping: Arc<AtomicBool>, fd: Option<i32>, on_key: Arc<dyn Fn(char) + Send + Sync>) -> Self {
+        let mut old_termios = None;
+        let mut active_fd = None;
+
+        if let Some(raw_fd) = fd
+            && unsafe { libc::isatty(raw_fd) } == 1 {
+                let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+                if unsafe { libc::tcgetattr(raw_fd, &mut orig) } == 0 {
+                    let mut raw = orig;
+                    raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+                    raw.c_cc[libc::VMIN] = 1;
+                    raw.c_cc[libc::VTIME] = 0;
+                    if unsafe { libc::tcsetattr(raw_fd, libc::TCSAFLUSH, &raw) } == 0 {
+                        old_termios = Some(orig);
+                        active_fd = Some(raw_fd);
+                    }
+                }
+            }
+
+        let handle = active_fd.map(|tty_fd| {
+            let stop_c = Arc::clone(&stopping);
+            thread::spawn(move || {
+                while !stop_c.load(Ordering::Relaxed) {
+                    let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+                    unsafe {
+                        libc::FD_ZERO(&mut rfds);
+                        libc::FD_SET(tty_fd, &mut rfds);
+                    }
+                    let mut tv = libc::timeval {
+                        tv_sec: 0,
+                        tv_usec: 100_000,
+                    };
+                    let ready = unsafe {
+                        libc::select(tty_fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv)
+                    };
+                    if ready <= 0 {
+                        continue;
+                    }
+                    let mut ch: u8 = 0;
+                    let n = unsafe { libc::read(tty_fd, (&mut ch as *mut u8).cast(), 1) };
+                    if n <= 0 {
+                        break;
+                    }
+                    let c = (ch as char).to_ascii_lowercase();
+                    if matches!(c, '1'..='9' | 'r' | 'q') {
+                        on_key(c);
+                    }
+                }
+            })
+        });
+
+        Self {
+            stopping,
+            fd: active_fd,
+            old_termios,
+            handle,
+        }
+    }
+
+    pub fn start(stopping: Arc<AtomicBool>, on_key: Arc<dyn Fn(char) + Send + Sync>) -> Self {
+        let fd = if io::stdin().is_terminal() {
+            Some(libc::STDIN_FILENO)
+        } else {
+            None
+        };
+        Self::start_with_fd(stopping, fd, on_key)
+    }
+
+    pub fn stop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if let (Some(fd), Some(orig)) = (self.fd, self.old_termios.take()) {
+            unsafe {
+                libc::tcsetattr(fd, libc::TCSADRAIN, &orig);
+            }
+        }
+    }
+}
+
+impl Drop for KeyListener {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn render_dashboard(
+    resolution: &str,
+    fps: u32,
+    active_scene: i16,
+    wanted_slot: u8,
+    windows: &[SelectableWindow],
+    status_reason: &str,
+    phase: &str,
+) -> String {
+    let badge = match active_scene {
+        x if x == i16::from(SCENE_INTRO) => "INTRO",
+        x if x == i16::from(SCENE_LIVE) => "LIVE: Mobile Screen",
+        x if x == i16::from(SCENE_COMING_SOON) => "COMING SOON",
+        x if x == i16::from(SCENE_OUTRO) => "OUTRO",
+        x if x == i16::from(SCENE_WINDOW) => "LIVE: Desktop App",
+        _ => "STARTING",
+    };
+
+    let mut lines = vec![
+        format!("TuckFeed  |  {phase}  |  {resolution}@{fps}  |  Output: {badge}"),
+        "-".repeat(68),
+        format!(
+            "  {} [1] Coming Soon        (Privacy Screen)",
+            if wanted_slot == 1 { '*' } else { ' ' }
+        ),
+        format!(
+            "  {} [2] Mobile Screen",
+            if wanted_slot == 2 { '*' } else { ' ' }
+        ),
+    ];
+    for (idx, win) in windows.iter().take(7).enumerate() {
+        let slot = (idx + 3) as u8;
+        let mark = if wanted_slot == slot { '*' } else { ' ' };
+        lines.push(format!("  {mark} [{slot}] {}", win.label));
+    }
+    if windows.is_empty() {
+        lines.push("    [-] No other open app windows".into());
+    }
+    lines.push("-".repeat(68));
+    lines.push(format!("  State: {status_reason}"));
+    lines.push("  Keys : [1-9] Select Screen   [r] Refresh List   [q] Outro & Stop".into());
+    format!("{}\n", lines.join("\n"))
+}
+
+fn draw_dashboard(text: &str, use_ansi: bool) {
+    let mut out = io::stdout().lock();
+    if use_ansi {
+        let _ = write!(out, "\x1b[2J\x1b[H{text}");
+    } else {
+        let _ = write!(out, "\n{text}");
+    }
+    let _ = out.flush();
+}
+
+pub struct GuardLoopContext<'a> {
+    pub opts: &'a StreamOptions,
+    pub scrcpy_pid: Option<u32>,
+    pub scrcpy_exited: &'a AtomicBool,
+    pub ctrl: &'a dyn SceneController,
+    pub inspector: &'a dyn WindowInspector,
+    pub feeder: Option<&'a WindowPipeFeeder>,
+    pub key_rx: &'a mpsc::Receiver<char>,
+    pub stopping: &'a AtomicBool,
+    pub quit_requested: &'a AtomicBool,
+    pub skip_outro: &'a AtomicBool,
+    pub status_errors: &'a Mutex<Vec<String>>,
+    pub on_outro_done: &'a dyn Fn(),
+}
+
+pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
+    let GuardLoopContext {
+        opts,
+        scrcpy_pid,
+        scrcpy_exited,
+        ctrl,
+        inspector,
+        feeder,
+        key_rx,
+        stopping,
+        quit_requested,
+        skip_outro,
+        status_errors,
+        on_outro_done,
+    } = ctx;
+    let use_ansi = io::stdout().is_terminal();
+    let start_live = (opts.mode == "pipe" || opts.mode == "v4l2") && (!opts.hide_on_switch || opts.no_preview);
+    let ready_scene = if opts.intro_sec > 0.0 {
+        SCENE_INTRO
+    } else if start_live {
+        SCENE_LIVE
+    } else {
+        SCENE_COMING_SOON
+    };
+    let ready_audio = if opts.intro_sec > 0.0 {
+        opts.keep_audio_on_brb
+    } else {
+        start_live || opts.keep_audio_on_brb
+    };
+
+    let mut handshake_ok = false;
+    while !stopping.load(Ordering::Relaxed)
+        && !quit_requested.load(Ordering::Relaxed)
+        && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
+    {
+        if GLOBAL_GRACEFUL_QUIT.load(Ordering::Relaxed) {
+            quit_requested.store(true, Ordering::Release);
+            break;
+        }
+        if ctrl.set_scene(ready_scene, ready_audio) {
+            handshake_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    let mut windows = inspector.list_selectable_windows(&opts.window_title);
+    let mut wanted_slot: u8 = 2;
+    let mut selected_wid: Option<u32> = None;
+    let mut last_render = String::new();
+    let init_snap = inspector.snapshot(None);
+    let mut known_terminals: HashSet<u32> = init_snap.terminal_windows.into_iter().collect();
+    let mut terminal_latched = false;
+
+    if handshake_ok
+        && opts.intro_sec > 0.0
+        && !quit_requested.load(Ordering::Relaxed)
+        && !stopping.load(Ordering::Relaxed)
+    {
+        let view = render_dashboard(
+            &opts.resolution,
+            opts.fps,
+            i16::from(SCENE_INTRO),
+            wanted_slot,
+            &windows,
+            &format!("Auto Intro ({}s)", opts.intro_sec),
+            "INTRO",
+        );
+        draw_dashboard(&view, use_ansi);
+        let intro_end = Instant::now() + Duration::from_secs_f64(opts.intro_sec);
+        while Instant::now() < intro_end
+            && !stopping.load(Ordering::Relaxed)
+            && !quit_requested.load(Ordering::Relaxed)
+            && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
+        {
+            if GLOBAL_GRACEFUL_QUIT.load(Ordering::Relaxed) {
+                quit_requested.store(true, Ordering::Release);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let mut current_scene: i16 = if handshake_ok { i16::from(ready_scene) } else { -1 };
+    let mut last_refresh = Instant::now();
+
+    while !stopping.load(Ordering::Relaxed)
+        && !quit_requested.load(Ordering::Relaxed)
+        && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
+    {
+        if GLOBAL_GRACEFUL_QUIT.load(Ordering::Relaxed) {
+            quit_requested.store(true, Ordering::Release);
+            break;
+        }
+        let mut refresh_requested = false;
+        while let Ok(key) = key_rx.try_recv() {
+            match key {
+                'r' => refresh_requested = true,
+                '1' => {
+                    wanted_slot = 1;
+                    selected_wid = None;
+                }
+                '2' => {
+                    wanted_slot = 2;
+                    selected_wid = None;
+                }
+                '3'..='9' => {
+                    let idx = (key as u8 - b'3') as usize;
+                    windows = inspector.list_selectable_windows(&opts.window_title);
+                    if let Some(w) = windows.get(idx) {
+                        wanted_slot = key as u8 - b'0';
+                        selected_wid = Some(w.window_id);
+                        refresh_requested = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if refresh_requested || last_refresh.elapsed() >= Duration::from_millis(1500) {
+            windows = inspector.list_selectable_windows(&opts.window_title);
+            last_refresh = Instant::now();
+            if wanted_slot >= 3
+                && let Some(sw) = selected_wid
+                    && let Some(pos) = windows.iter().position(|w| w.window_id == sw) {
+                        wanted_slot = (pos + 3) as u8;
+                    }
+        }
+
+        let snap = inspector.snapshot(selected_wid);
+        let cur_terms: HashSet<u32> = snap.terminal_windows.iter().copied().collect();
+        if cur_terms.difference(&known_terminals).next().is_some() {
+            terminal_latched = true;
+        }
+        known_terminals = cur_terms;
+        if !snap.active_is_terminal && !snap.terminal_above_active && !snap.selected_covered_by_terminal {
+            terminal_latched = false;
+        }
+
+        let (target_scene, mut reason, audio_on) = if wanted_slot == 2 && scrcpy_exited.load(Ordering::Relaxed) {
+            (SCENE_COMING_SOON, "Mobile connection closed".to_string(), false)
+        } else {
+            let (sc, rsn, aud) = evaluate_scene_policy(&ScenePolicyInput {
+                wanted_slot,
+                selected_window_id: selected_wid,
+                snapshot: Some(&snap),
+                expected_scrcpy_title: &opts.window_title,
+                scrcpy_pid,
+                mode: &opts.mode,
+                hide_on_switch: opts.hide_on_switch,
+                no_preview: opts.no_preview,
+                terminal_trigger_latched: terminal_latched,
+            });
+            (sc, rsn.to_string(), aud)
+        };
+
+        if let Some(fd) = feeder {
+            fd.set_target(if target_scene == SCENE_WINDOW { selected_wid } else { None });
+        }
+
+        if i16::from(target_scene) != current_scene
+            && ctrl.set_scene(target_scene, audio_on || opts.keep_audio_on_brb)
+        {
+            current_scene = i16::from(target_scene);
+        }
+
+        if let Ok(errs) = status_errors.lock()
+            && let Some(last) = errs.last() {
+                reason = last.clone();
+            }
+
+        let view = render_dashboard(
+            &opts.resolution,
+            opts.fps,
+            current_scene,
+            wanted_slot,
+            &windows,
+            &reason,
+            "LIVE",
+        );
+        if view != last_render {
+            draw_dashboard(&view, use_ansi);
+            last_render = view;
+        }
+
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    if let Some(fd) = feeder {
+        fd.set_target(None);
+    }
+
+    if quit_requested.load(Ordering::Relaxed)
+        && !stopping.load(Ordering::Relaxed)
+        && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
+    {
+        if opts.outro_sec > 0.0 {
+            let view = render_dashboard(
+                &opts.resolution,
+                opts.fps,
+                i16::from(SCENE_OUTRO),
+                1,
+                &[],
+                &format!("Auto Outro ({}s) — press 'q' again to skip", opts.outro_sec),
+                "OUTRO",
+            );
+            draw_dashboard(&view, use_ansi);
+            let outro_end = Instant::now() + Duration::from_secs_f64(opts.outro_sec);
+            let mut outro_applied = false;
+            while Instant::now() < outro_end
+                && !stopping.load(Ordering::Relaxed)
+                && !skip_outro.load(Ordering::Relaxed)
+                && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
+            {
+                if !outro_applied {
+                    outro_applied = ctrl.set_scene(SCENE_OUTRO, false);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        on_outro_done();
+    }
+}
+
+struct RuntimeTempDir(PathBuf);
+
+impl RuntimeTempDir {
+    fn create(base: &Path) -> Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = base.join(format!("tuckfeed-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .map_err(|e| TuckError::Runtime(format!("Failed creating runtime dir: {e}")))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| TuckError::Runtime(format!("Failed chmod on runtime dir: {e}")))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for RuntimeTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_fifo(path: &Path) -> Result<()> {
+    let cpath = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| TuckError::Validation("Invalid FIFO path".into()))?;
+    if unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) } != 0 {
+        return Err(TuckError::Runtime(format!(
+            "mkfifo failed for {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &PreflightResult) -> Result<i32> {
+    let _sig = SignalGuard::install();
+
+    if !opts.skip_countdown {
+        println!("[*] Starting broadcast in 3s... (Ctrl+C to cancel)");
+        for _ in 0..30 {
+            if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
+                println!("\n[*] Cancelled.");
+                return Ok(130);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    let _lock = InstanceLock::acquire(None)?;
+    let runtime_base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(generated_assets_dir);
+    let temp = RuntimeTempDir::create(&runtime_base)?;
+
+    let pipe_path = if opts.mode == "pipe" {
+        let p = temp.path().join("mobile.mkv");
+        make_fifo(&p)?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let win_pipe = if opts.privacy_shield {
+        let p = temp.path().join("win.yuv");
+        make_fifo(&p)?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let video_sock = if opts.privacy_shield {
+        Some(temp.path().join("video.sock"))
+    } else {
+        None
+    };
+    let audio_sock = if opts.privacy_shield {
+        Some(temp.path().join("audio.sock"))
+    } else {
+        None
+    };
+
+    let stopping = Arc::new(AtomicBool::new(false));
+    let quit_requested = Arc::new(AtomicBool::new(false));
+    let skip_outro = Arc::new(AtomicBool::new(false));
+    let scrcpy_exited = Arc::new(AtomicBool::new(false));
+    let status_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mut scrcpy_child: Option<Child> = None;
+    if !opts.no_scrcpy {
+        println!("[*] Connecting mobile capture & encoder...");
+        let sc_cmd = build_scrcpy_command(opts, pipe_path.as_deref())?;
+        let mut cmd = Command::new(&sc_cmd[0]);
+        cmd.args(&sc_cmd[1..])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        unsafe {
+            apply_pdeathsig_pre_exec(&mut cmd);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| TuckError::Validation(format!("Failed to start scrcpy: {e}")))?;
+        let wait_ms = if opts.mode == "pipe" { 350 } else { 2000 };
+        thread::sleep(Duration::from_millis(wait_ms));
+        if let Ok(Some(st)) = child.try_wait() {
+            let mut err_buf = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                use std::io::Read;
+                let _ = se.read_to_string(&mut err_buf);
+            }
+            let detail = err_buf.trim();
+            return Err(TuckError::Validation(format!(
+                "scrcpy exited prematurely ({st}){}",
+                if detail.is_empty() { String::new() } else { format!(": {detail}") }
+            )));
+        }
+        if let Some(mut se) = child.stderr.take() {
+            thread::spawn(move || {
+                let _ = io::copy(&mut se, &mut io::sink());
+            });
+        }
+        scrcpy_child = Some(child);
+    }
+
+    let (key_tx, key_rx) = mpsc::channel::<char>();
+    let ff_env = build_ffmpeg_env();
+
+    let feeder = if let Some(wp) = win_pipe.clone() {
+        let tx_lost = key_tx.clone();
+        Some(Arc::new(WindowPipeFeeder::start(
+            wp,
+            opts.display.clone(),
+            ff_env.clone(),
+            Arc::clone(&stopping),
+            Some(Arc::new(move || {
+                let _ = tx_lost.send('1');
+            })),
+        )))
+    } else {
+        None
+    };
+
+    let ff_cmd = build_ffmpeg_command(
+        opts,
+        targets,
+        &FfmpegBuildInput {
+            monitor_source: preflight.monitor.as_deref(),
+            mic_source: preflight.mic.as_deref(),
+            pipe_path: pipe_path.as_deref(),
+            video_sock: video_sock.as_deref(),
+            audio_sock: audio_sock.as_deref(),
+            win_pipe: win_pipe.as_deref(),
+            ffmpeg_bin: &preflight.ffmpeg_bin,
+            encoder: &preflight.encoder,
+            loglevel: "error",
+        },
+    )?;
+    let mut ff_proc_cmd = Command::new(&ff_cmd[0]);
+    ff_proc_cmd
+        .args(&ff_cmd[1..])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (k, v) in &ff_env {
+        ff_proc_cmd.env(k, v);
+    }
+    unsafe {
+        apply_pdeathsig_pre_exec(&mut ff_proc_cmd);
+    }
+    let mut ff_child = ff_proc_cmd
+        .spawn()
+        .map_err(|e| TuckError::Validation(format!("Failed to start ffmpeg: {e}")))?;
+
+    let ff_pid = ff_child.id() as libc::pid_t;
+    let ff_stderr = ff_child.stderr.take();
+
+    let qr_c = Arc::clone(&quit_requested);
+    let so_c = Arc::clone(&skip_outro);
+    let st_c = Arc::clone(&stopping);
+    let priv_flag = opts.privacy_shield;
+    let key_tx_cb = key_tx.clone();
+    let mut key_listener = KeyListener::start(
+        Arc::clone(&stopping),
+        Arc::new(move |ch| {
+            if ch == 'q' {
+                if qr_c.swap(true, Ordering::SeqCst) {
+                    so_c.store(true, Ordering::SeqCst);
+                } else if !priv_flag {
+                    st_c.store(true, Ordering::SeqCst);
+                    unsafe {
+                        libc::kill(ff_pid, libc::SIGTERM);
+                    }
+                }
+            } else {
+                let _ = key_tx_cb.send(ch);
+            }
+        }),
+    );
+
+    let sc_pid = scrcpy_child.as_ref().map(Child::id);
+    let guard_handle = if opts.privacy_shield {
+        let opts_c = opts.clone();
+        let vs_c = video_sock.clone().unwrap();
+        let as_c = audio_sock.clone().unwrap();
+        let st_c = Arc::clone(&stopping);
+        let qr_c = Arc::clone(&quit_requested);
+        let so_c = Arc::clone(&skip_outro);
+        let se_c = Arc::clone(&scrcpy_exited);
+        let errs_c = Arc::clone(&status_errors);
+        let feeder_c = feeder.clone();
+        Some(thread::spawn(move || {
+            for _ in 0..120 {
+                if st_c.load(Ordering::Relaxed) || GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
+                    return;
+                }
+                if vs_c.exists() && as_c.exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !vs_c.exists() || !as_c.exists() {
+                return;
+            }
+            let Ok(ctrl) = ZmqFilterController::connect(&vs_c, &as_c) else {
+                return;
+            };
+            let Ok(x11) = X11Inspector::open(&opts_c.display) else {
+                return;
+            };
+            let done_stop = Arc::clone(&st_c);
+            run_privacy_guard_loop(GuardLoopContext {
+                opts: &opts_c,
+                scrcpy_pid: sc_pid,
+                scrcpy_exited: &se_c,
+                ctrl: &ctrl,
+                inspector: &x11,
+                feeder: feeder_c.as_deref(),
+                key_rx: &key_rx,
+                stopping: &st_c,
+                quit_requested: &qr_c,
+                skip_outro: &so_c,
+                status_errors: &errs_c,
+                on_outro_done: &move || {
+                    done_stop.store(true, Ordering::Release);
+                    unsafe {
+                        libc::kill(ff_pid, libc::SIGTERM);
+                    }
+                },
+            });
+        }))
+    } else {
+        None
+    };
+
+    let secrets: Vec<String> = targets.iter().map(|t| t.stream_key.clone()).collect();
+    let errs_stderr = Arc::clone(&status_errors);
+    let qr_stderr = Arc::clone(&quit_requested);
+    let stderr_handle = ff_stderr.map(|pipe| {
+        thread::spawn(move || {
+            let reader = BufReader::new(pipe);
+            let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            for line in reader.lines().map_while(|l| l.ok()) {
+                let clean = redact_secrets(&line, &secret_refs);
+                if !clean.is_empty() && !qr_stderr.load(Ordering::Relaxed)
+                    && let Ok(mut list) = errs_stderr.lock() {
+                        let snippet: String = clean.chars().take(60).collect();
+                        list.push(format!("Encoder notice: {snippet}"));
+                    }
+            }
+        })
+    });
+
+    let mut exit_code = 0;
+    loop {
+        if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
+            stopping.store(true, Ordering::Release);
+            println!("\n[*] Stopping stream immediately...");
+            break;
+        }
+        if let Some(sc) = scrcpy_child.as_mut()
+            && matches!(sc.try_wait(), Ok(Some(_))) {
+                scrcpy_exited.store(true, Ordering::Release);
+                let pipe_not_ready = opts.mode == "pipe"
+                    && video_sock.as_ref().is_some_and(|vs| !vs.exists());
+                if pipe_not_ready {
+                    eprintln!("\n[error] Mobile capture (scrcpy) exited before stream initialized.");
+                    exit_code = 1;
+                    break;
+                }
+                if !opts.privacy_shield && !stopping.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        match ff_child.try_wait() {
+            Ok(Some(st)) => {
+                exit_code = st.code().unwrap_or(1);
+                break;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(80)),
+            Err(_) => {
+                exit_code = 1;
+                break;
+            }
+        }
+    }
+
+    stopping.store(true, Ordering::Release);
+    key_listener.stop();
+    if let Some(fd) = feeder
+        && let Ok(mut own) = Arc::try_unwrap(fd) {
+            own.stop();
+        }
+    terminate_child(&mut ff_child, "ffmpeg");
+    if let Some(sc) = scrcpy_child.as_mut() {
+        terminate_child(sc, "scrcpy");
+    }
+    if let Some(h) = guard_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+
+    if quit_requested.load(Ordering::Relaxed) && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
+        println!("\n[*] Outro finished. Stream stopped cleanly.");
+        return Ok(0);
+    }
+    if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
+        return Ok(0);
+    }
+    Ok(exit_code)
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+enum ModeArg {
+    Pipe,
+    V4l2,
+    Screen,
+}
+
+impl ModeArg {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pipe => "pipe",
+            Self::V4l2 => "v4l2",
+            Self::Screen => "screen",
+        }
+    }
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+enum FitArg {
+    Contain,
+    Blur,
+    Stretch,
+    Zoom,
+}
+
+impl FitArg {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Contain => "contain",
+            Self::Blur => "blur",
+            Self::Stretch => "stretch",
+            Self::Zoom => "zoom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, ValueEnum)]
+enum CamPosArg {
+    Br,
+    Bl,
+    Tr,
+    Tl,
+}
+
+impl CamPosArg {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Br => "br",
+            Self::Bl => "bl",
+            Self::Tr => "tr",
+            Self::Tl => "tl",
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "tuckfeed", about = "TuckFeed: lightweight Linux scrcpy & desktop Kick/YouTube streamer with automatic terminal privacy curtain.")]
+pub struct CliArgs {
+    #[arg(long)]
+    init: bool,
+    #[arg(long)]
+    config: Option<PathBuf>,
+    #[arg(long)]
+    check: bool,
+    #[arg(long, value_enum, default_value_t = ModeArg::Pipe)]
+    mode: ModeArg,
+    #[arg(long)]
+    v4l2_device: Option<PathBuf>,
+    #[arg(long)]
+    no_preview: bool,
+    #[arg(long)]
+    windowed: bool,
+    #[arg(long)]
+    no_scrcpy: bool,
+    #[arg(long)]
+    keep_live: bool,
+    #[arg(long)]
+    no_privacy_shield: bool,
+    #[arg(long)]
+    coming_soon: Option<PathBuf>,
+    #[arg(long)]
+    intro: Option<PathBuf>,
+    #[arg(long)]
+    outro: Option<PathBuf>,
+    #[arg(long, default_value_t = 4.0)]
+    intro_sec: f64,
+    #[arg(long, default_value_t = 5.0)]
+    outro_sec: f64,
+    #[arg(long)]
+    ad_dir: Option<PathBuf>,
+    #[arg(long)]
+    no_banners: bool,
+    #[arg(long)]
+    keep_audio_on_brb: bool,
+    #[arg(long, default_value = "auto")]
+    resolution: String,
+    #[arg(long, value_enum, default_value_t = FitArg::Contain)]
+    fit: FitArg,
+    #[arg(long, default_value_t = 60)]
+    fps: u32,
+    #[arg(long)]
+    bitrate: Option<u32>,
+    #[arg(long)]
+    mic: bool,
+    #[arg(long)]
+    mic_source: Option<String>,
+    #[arg(long)]
+    audio_monitor: Option<String>,
+    #[arg(long)]
+    cam: bool,
+    #[arg(long)]
+    cam_device: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = CamPosArg::Br)]
+    cam_pos: CamPosArg,
+    #[arg(long)]
+    adb_serial: Option<String>,
+    #[arg(long)]
+    display: Option<String>,
+    #[arg(long)]
+    vaapi_device: Option<PathBuf>,
+    #[arg(long)]
+    ca_file: Option<PathBuf>,
+    #[arg(long)]
+    allow_host: Vec<String>,
+    #[arg(long)]
+    allow_insecure_rtmp: bool,
+    #[arg(long, default_value = "auto")]
+    encoder: String,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    social: Vec<String>,
+    #[arg(long)]
+    yes: bool,
+}
+
+pub fn run_cli_with<I, T>(itr: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args = match CliArgs::try_parse_from(itr) {
+        Ok(a) => a,
+        Err(e) => {
+            let code = e.exit_code();
+            let _ = e.print();
+            return code;
+        }
+    };
+
+    if args.no_scrcpy && !matches!(args.mode, ModeArg::Screen) {
+        eprintln!("[error] --no-scrcpy requires --mode screen");
+        return 2;
+    }
+
+    match run_parsed(args) {
+        Ok(code) => code,
+        Err(e) => {
+            let msg = redact_secrets(&e.to_string(), &[]);
+            eprintln!("[error] {msg}");
+            match e {
+                TuckError::Validation(_) => 2,
+                TuckError::Runtime(_) => 1,
+            }
+        }
+    }
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush().map_err(|e| TuckError::Runtime(e.to_string()))?;
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf).map_err(|e| TuckError::Runtime(e.to_string()))?;
+    Ok(buf.trim().to_string())
+}
+
+fn run_init_wizard() -> Result<i32> {
+    let dir = config_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", dir.display())))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| TuckError::Runtime(format!("Failed chmod 700 on {}: {e}", dir.display())))?;
+
+    println!("TuckFeed Setup (Kick & YouTube)");
+    println!("  1) Kick only");
+    println!("  2) YouTube only");
+    println!("  3) Kick + YouTube (multistream)");
+    let choice = prompt_line("Select target [1/2/3]: ")?;
+
+    let mut targets = Vec::new();
+    if choice == "1" || choice == "3" {
+        let mut srv = prompt_line("Kick RTMPS server (Enter for default global ingest): ")?;
+        if srv.is_empty() {
+            srv = "rtmps://fa723fc1b171.global-contribute.live-video.net/app".to_string();
+        }
+        let key = prompt_line("Kick stream key: ")?;
+        if !key.is_empty() {
+            targets.push(serde_json::json!({ "name": "Kick", "server": srv, "key": key }));
+        }
+    }
+    if choice == "2" || choice == "3" {
+        let mut srv = prompt_line("YouTube RTMPS server (Enter for rtmps://a.rtmps.youtube.com/live2): ")?;
+        if srv.is_empty() {
+            srv = "rtmps://a.rtmps.youtube.com/live2".to_string();
+        }
+        let key = prompt_line("YouTube stream key: ")?;
+        if !key.is_empty() {
+            targets.push(serde_json::json!({ "name": "YouTube", "server": srv, "key": key }));
+        }
+    }
+    if targets.is_empty() {
+        return Err(TuckError::Validation("Setup aborted: no stream targets configured".into()));
+    }
+
+    let svc_path = dir.join("service.json");
+    let svc_json = if targets.len() == 1 {
+        serde_json::json!({ "type": "rtmp_custom", "settings": targets[0] })
+    } else {
+        serde_json::json!({ "targets": targets })
+    };
+    let svc_text = serde_json::to_string_pretty(&svc_json)
+        .map_err(|e| TuckError::Runtime(format!("JSON serialize failed: {e}")))?;
+    fs::write(&svc_path, svc_text)
+        .map_err(|e| TuckError::Runtime(format!("Failed writing {}: {e}", svc_path.display())))?;
+    fs::set_permissions(&svc_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", svc_path.display())))?;
+    println!("[ok] Saved stream config (0600): {}", svc_path.display());
+
+    let title = prompt_line("Bottom-bar display title (Enter for TUCKFEED): ")?;
+    let x_handle = prompt_line("X handle (optional, e.g. @myhandle, Enter to skip): ")?;
+    let ig_handle = prompt_line("Instagram handle (optional, e.g. @myhandle, Enter to skip): ")?;
+    let logo_src = prompt_line("Custom logo PNG path (optional, Enter for default emblem): ")?;
+    let font_src = prompt_line("Custom font .otf/.ttf path (optional, Enter for system font): ")?;
+
+    let mut socials = Vec::new();
+    if !x_handle.is_empty() {
+        socials.push(serde_json::json!({ "platform": "x", "handle": x_handle }));
+    }
+    if !ig_handle.is_empty() {
+        socials.push(serde_json::json!({ "platform": "instagram", "handle": ig_handle }));
+    }
+
+    if !title.is_empty() || !socials.is_empty() {
+        let brand_path = dir.join("brand.json");
+        let brand_json = serde_json::json!({
+            "title": if title.is_empty() { "TUCKFEED" } else { &title },
+            "accent_rgb": [40, 224, 248],
+            "socials": socials
+        });
+        let brand_text = serde_json::to_string_pretty(&brand_json)
+            .map_err(|e| TuckError::Runtime(format!("JSON serialize failed: {e}")))?;
+        fs::write(&brand_path, brand_text)
+            .map_err(|e| TuckError::Runtime(format!("Failed writing {}: {e}", brand_path.display())))?;
+        fs::set_permissions(&brand_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", brand_path.display())))?;
+        println!("[ok] Saved brand config (0600): {}", brand_path.display());
+    }
+
+    if !logo_src.is_empty() || !font_src.is_empty() {
+        let brand_dir = dir.join("brand");
+        fs::create_dir_all(&brand_dir)
+            .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", brand_dir.display())))?;
+        fs::set_permissions(&brand_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| TuckError::Runtime(format!("Failed chmod 700 on {}: {e}", brand_dir.display())))?;
+
+        if !logo_src.is_empty() {
+            let src = Path::new(&logo_src);
+            if !src.is_file() {
+                return Err(TuckError::Validation(format!("Logo file not found: {logo_src}")));
+            }
+            let dst = brand_dir.join("logo.png");
+            fs::copy(src, &dst)
+                .map_err(|e| TuckError::Runtime(format!("Failed copying logo: {e}")))?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))
+                .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", dst.display())))?;
+            println!("[ok] Saved custom logo (0600): {}", dst.display());
+        }
+        if !font_src.is_empty() {
+            let src = Path::new(&font_src);
+            if !src.is_file() {
+                return Err(TuckError::Validation(format!("Font file not found: {font_src}")));
+            }
+            let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("otf");
+            if !ext.eq_ignore_ascii_case("otf") && !ext.eq_ignore_ascii_case("ttf") {
+                return Err(TuckError::Validation("Custom font must be .otf or .ttf".into()));
+            }
+            let dst = brand_dir.join(format!("font.{}", ext.to_ascii_lowercase()));
+            fs::copy(src, &dst)
+                .map_err(|e| TuckError::Runtime(format!("Failed copying font: {e}")))?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))
+                .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", dst.display())))?;
+            println!("[ok] Saved custom font (0600): {}", dst.display());
+        }
+    }
+    Ok(0)
+}
+
+fn run_parsed(args: CliArgs) -> Result<i32> {
+    if args.init {
+        return run_init_wizard();
+    }
+    if !ALLOWED_ENCODERS.contains(&args.encoder.as_str()) {
+        return Err(TuckError::Validation(format!(
+            "Unsupported --encoder '{}'; expected auto, vaapi, nvenc, qsv, or x264",
+            args.encoder
+        )));
+    }
+    let display = args
+        .display
+        .unwrap_or_else(|| std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into()));
+    if !display_regex().is_match(&display) {
+        return Err(TuckError::Validation(format!("Invalid X11 display string: {display}")));
+    }
+    if !(0.0..=60.0).contains(&args.intro_sec) {
+        return Err(TuckError::Validation("--intro-sec must be between 0 and 60".into()));
+    }
+    if !(0.0..=60.0).contains(&args.outro_sec) {
+        return Err(TuckError::Validation("--outro-sec must be between 0 and 60".into()));
+    }
+    if args.resolution != "auto" && !ALLOWED_RESOLUTIONS.contains(&args.resolution.as_str()) {
+        return Err(TuckError::Validation(format!("Unsupported resolution: {}", args.resolution)));
+    }
+    if !crate::config::ALLOWED_FPS.contains(&args.fps) {
+        return Err(TuckError::Validation("--fps must be 30 or 60".into()));
+    }
+
+    let mode_s = args.mode.as_str().to_string();
+    let (sw, sh) = detect_x11_screen_size(&display)?;
+    let resolved_res = resolve_stream_resolution(&args.resolution, &mode_s, sw, sh)?;
+    let resolved_bitrate = args
+        .bitrate
+        .unwrap_or_else(|| default_bitrate_kbps(&resolved_res, args.fps));
+    let gen_dir = generated_assets_dir();
+    let fit_s = args.fit.as_str();
+    if !ALLOWED_FIT_MODES.contains(&fit_s) {
+        return Err(TuckError::Validation(format!("Invalid fit mode: {fit_s}")));
+    }
+
+    let opts = StreamOptions {
+        config_path: args.config.unwrap_or_else(resolve_default_config_path),
+        mode: mode_s,
+        resolution: resolved_res.clone(),
+        fps: args.fps,
+        bitrate_kbps: resolved_bitrate,
+        enable_mic: args.mic,
+        enable_cam: args.cam,
+        cam_device: args.cam_device.unwrap_or_else(|| PathBuf::from(DEFAULT_CAM_DEVICE)),
+        cam_pos: args.cam_pos.as_str().to_string(),
+        v4l2_device: args.v4l2_device,
+        vaapi_device: args.vaapi_device.unwrap_or_else(|| PathBuf::from(DEFAULT_VAAPI_DEVICE)),
+        ca_file: args.ca_file.unwrap_or_else(|| PathBuf::from(DEFAULT_CA_FILE)),
+        display,
+        fullscreen: !args.windowed,
+        no_scrcpy: args.no_scrcpy,
+        no_preview: args.no_preview,
+        adb_serial: args.adb_serial,
+        audio_monitor: args.audio_monitor,
+        audio_mic: args.mic_source,
+        allow_hosts: args.allow_host,
+        allow_insecure_rtmp: args.allow_insecure_rtmp,
+        encoder: args.encoder,
+        brand_title: args.title,
+        brand_socials: args.social,
+        skip_countdown: args.yes,
+        privacy_shield: !args.no_privacy_shield && !args.no_scrcpy,
+        hide_on_switch: !args.keep_live,
+        coming_soon_path: args.coming_soon.unwrap_or_else(|| gen_dir.join("coming_soon.png")),
+        keep_audio_on_brb: args.keep_audio_on_brb,
+        window_title: format!("tuckfeed-scrcpy-{}", std::process::id()),
+        fit_mode: fit_s.to_string(),
+        use_banners: !args.no_banners,
+        ad_dir: args.ad_dir.unwrap_or_else(default_ad_dir),
+        banner_bot_path: gen_dir.join("banner_bot.png"),
+        intro_path: args.intro.unwrap_or_else(|| gen_dir.join("intro.png")),
+        outro_path: args.outro.unwrap_or_else(|| gen_dir.join("outro.png")),
+        intro_sec: args.intro_sec,
+        outro_sec: args.outro_sec,
+    };
+
+    println!("[ok] Profile: {resolved_res}@{} CBR {}k (fit={})", opts.fps, opts.bitrate_kbps, opts.fit_mode);
+    let targets = load_stream_targets(&opts.config_path, &opts.allow_hosts, opts.allow_insecure_rtmp)?;
+    let preflight = run_preflight(&opts, &targets)?;
+    if args.check {
+        println!("[ok] Pre-flight passed; ready to stream.");
+        return Ok(0);
+    }
+    run_stream(&opts, &targets, &preflight)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::X11WindowSnapshot;
+    use std::ffi::CString;
+
+    struct MockCtrl {
+        calls: Mutex<Vec<(u8, bool)>>,
+        fail_first: AtomicBool,
+    }
+
+    impl SceneController for MockCtrl {
+        fn set_scene(&self, scene_idx: u8, audio_on: bool) -> bool {
+            if self.fail_first.swap(false, Ordering::SeqCst) {
+                return false;
+            }
+            self.calls.lock().unwrap().push((scene_idx, audio_on));
+            true
+        }
+    }
+
+    struct MockInspector {
+        mode: Mutex<u8>, // 0=mobile, 1=terminal, 2=desktop window #3
+    }
+
+    impl WindowInspector for MockInspector {
+        fn list_selectable_windows(&self, _excl: &str) -> Vec<SelectableWindow> {
+            vec![SelectableWindow {
+                window_id: 0x444,
+                label: "Web Browser".into(),
+                width: 1920,
+                height: 1080,
+            }]
+        }
+        fn snapshot(&self, sel: Option<u32>) -> X11WindowSnapshot {
+            let m = *self.mode.lock().unwrap();
+            if m == 1 {
+                X11WindowSnapshot {
+                    active_is_terminal: true,
+                    terminal_windows: vec![99, 100],
+                    terminal_above_active: true,
+                    selected_viewable: sel.is_some(),
+                    selected_covered_by_terminal: true,
+                    ..Default::default()
+                }
+            } else {
+                X11WindowSnapshot {
+                    active_window: 101,
+                    active_title: "tuckfeed-scrcpy-1".into(),
+                    active_pid: Some(500),
+                    active_viewable: true,
+                    active_width: 1920,
+                    active_height: 1080,
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    terminal_windows: vec![99],
+                    selected_viewable: sel == Some(0x444),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_hides_secrets_and_raw_titles() {
+        let out = render_dashboard(
+            "1920x1080",
+            60,
+            i16::from(SCENE_WINDOW),
+            3,
+            &[SelectableWindow {
+                window_id: 0xabc,
+                label: "Web Browser".into(),
+                width: 1920,
+                height: 1080,
+            }],
+            "Selected desktop window live",
+            "LIVE",
+        );
+        assert!(out.contains("[1] Coming Soon"));
+        assert!(out.contains("[2] Mobile Screen"));
+        assert!(out.contains("[3] Web Browser"));
+        assert!(!out.contains("0xabc"));
+        assert!(!out.contains("sk_"));
+        assert!(!out.contains("live-video.net"));
+    }
+
+    #[test]
+    fn key_listener_reads_13rq_on_real_pty() {
+        let mut master: i32 = -1;
+        let mut slave: i32 = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let stopping = Arc::new(AtomicBool::new(false));
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let kc = Arc::clone(&keys);
+        let mut kl = KeyListener::start_with_fd(
+            Arc::clone(&stopping),
+            Some(slave),
+            Arc::new(move |c| kc.lock().unwrap().push(c)),
+        );
+        let msg = b"13rq";
+        unsafe {
+            libc::write(master, msg.as_ptr().cast(), msg.len());
+        }
+        for _ in 0..30 {
+            if keys.lock().unwrap().len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        kl.stop();
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        assert_eq!(*keys.lock().unwrap(), vec!['1', '3', 'r', 'q']);
+    }
+
+    #[test]
+    fn guard_loop_transitions_intro_mobile_terminal_window_outro() {
+        let ctrl = MockCtrl {
+            calls: Mutex::new(Vec::new()),
+            fail_first: AtomicBool::new(true), // Proves retry on early startup handshake
+        };
+        let insp = MockInspector {
+            mode: Mutex::new(0),
+        };
+        let (tx, rx) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let skip = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let errs = Mutex::new(Vec::new());
+
+        let opts = StreamOptions {
+            config_path: PathBuf::from("/tmp/s.json"),
+            mode: "pipe".into(),
+            resolution: "1920x1080".into(),
+            fps: 60,
+            bitrate_kbps: 5000,
+            enable_mic: false,
+            enable_cam: false,
+            cam_device: PathBuf::from("/dev/video0"),
+            cam_pos: "br".into(),
+            v4l2_device: None,
+            vaapi_device: PathBuf::from("/dev/dri/renderD128"),
+            ca_file: PathBuf::from(DEFAULT_CA_FILE),
+            display: ":0.0".into(),
+            fullscreen: true,
+            no_scrcpy: false,
+            no_preview: false,
+            adb_serial: None,
+            audio_monitor: None,
+            audio_mic: None,
+            allow_hosts: vec![],
+            allow_insecure_rtmp: false,
+            encoder: "auto".into(),
+            brand_title: None,
+            brand_socials: vec![],
+            skip_countdown: true,
+            privacy_shield: true,
+            hide_on_switch: true,
+            coming_soon_path: PathBuf::from("/tmp/cs.png"),
+            keep_audio_on_brb: false,
+            window_title: "tuckfeed-scrcpy-1".into(),
+            fit_mode: "contain".into(),
+            use_banners: true,
+            ad_dir: PathBuf::from("/tmp"),
+            banner_bot_path: PathBuf::from("/tmp/bb.png"),
+            intro_path: PathBuf::from("/tmp/in.png"),
+            outro_path: PathBuf::from("/tmp/out.png"),
+            intro_sec: 0.1,
+            outro_sec: 0.1,
+        };
+
+        thread::scope(|s| {
+            let q_c = Arc::clone(&quit);
+            let m_insp = &insp;
+            let opts_r = &opts;
+            let ctrl_r = &ctrl;
+            let st_r = &stopping;
+            let sk_r = &skip;
+            let err_r = &errs;
+            s.spawn(move || {
+                run_privacy_guard_loop(GuardLoopContext {
+                    opts: opts_r,
+                    scrcpy_pid: Some(500),
+                    scrcpy_exited: &exited,
+                    ctrl: ctrl_r,
+                    inspector: m_insp,
+                    feeder: None,
+                    key_rx: &rx,
+                    stopping: st_r,
+                    quit_requested: &q_c,
+                    skip_outro: sk_r,
+                    status_errors: err_r,
+                    on_outro_done: &|| {},
+                });
+            });
+            thread::sleep(Duration::from_millis(320)); // Past Intro + Mobile LIVE
+            *insp.mode.lock().unwrap() = 1; // Terminal opens -> Auto Coming Soon
+            thread::sleep(Duration::from_millis(120));
+            *insp.mode.lock().unwrap() = 0; // Leave terminal -> Mobile resumes
+            thread::sleep(Duration::from_millis(120));
+            let _ = tx.send('3'); // Select Web Browser [3]
+            thread::sleep(Duration::from_millis(120));
+            quit.store(true, Ordering::Release); // Quit -> Auto Outro
+        });
+
+        let seq: Vec<u8> = ctrl.calls.lock().unwrap().iter().map(|c| c.0).collect();
+        assert_eq!(seq, vec![SCENE_INTRO, SCENE_LIVE, SCENE_COMING_SOON, SCENE_LIVE, SCENE_WINDOW, SCENE_OUTRO]);
+        let _ = CString::new("ok");
+    }
+}
