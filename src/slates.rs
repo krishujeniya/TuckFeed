@@ -7,6 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const LOGO_BLUE_ACCENT: [u8; 4] = [40, 224, 248, 255];
+pub const SLATE_TITLE_WHITE: [u8; 4] = [248, 250, 252, 255];
 const BOLD_FONT_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const LATO_BOLD_FONT_PATH: &str = "/usr/share/fonts/truetype/lato/Lato-Bold.ttf";
 
@@ -753,7 +754,7 @@ pub fn ensure_slate_image(
         title,
         font_size,
         tracking,
-        LOGO_BLUE_ACCENT,
+        SLATE_TITLE_WHITE,
         bold_r,
     );
 
@@ -999,7 +1000,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn generates_borderless_black_slates_with_logo_blue_title() {
+    fn generates_borderless_black_slates_with_white_title() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_slates_{nanos}"));
         fs::create_dir_all(&td).unwrap();
@@ -1016,11 +1017,11 @@ mod tests {
             assert_eq!((im.width(), im.height()), (1280, 720));
             assert_eq!(im.get_pixel(0, 0).0, [0, 0, 0]);
             assert_eq!(im.get_pixel(21, 360).0, [0, 0, 0]);
-            let blue_hits = im
+            let white_hits = im
                 .pixels()
-                .filter(|px| px.0[0] < 70 && px.0[1] > 190 && px.0[2] > 220)
+                .filter(|px| px.0[0] > 235 && px.0[1] > 235 && px.0[2] > 235)
                 .count();
-            assert!(blue_hits > 300, "Expected blue title pixels, found {blue_hits}");
+            assert!(white_hits > 300, "Expected white title pixels, found {white_hits}");
         }
         let _ = fs::remove_dir_all(&td);
     }
