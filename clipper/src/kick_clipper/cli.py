@@ -26,7 +26,9 @@ from kick_clipper.kick_api import (
     capture_localhost_callback,
     extract_oauth_code,
     generate_pkce_pair,
+    load_app_config,
     load_tokens,
+    save_app_config,
     save_tokens,
 )
 from kick_clipper.models import (
@@ -74,13 +76,26 @@ def _resolve_session_and_out(
 
 
 def _lookup_kick_stream_start(channel: str | None) -> tuple[str | None, int | None]:
-    slug = (channel or os.environ.get("KICK_CHANNEL_SLUG", "")).strip()
+    app_cfg = load_app_config() or {}
+    slug = (
+        channel or os.environ.get("KICK_CHANNEL_SLUG", "") or app_cfg.get("channel_slug", "")
+    ).strip()
     tokens = load_tokens()
     if not slug or not tokens or not tokens.get("access_token"):
         return None, None
     try:
         with KickApiClient(access_token=tokens["access_token"]) as api:
-            state = api.get_channel(slug)
+            try:
+                state = api.get_channel(slug)
+            except Exception:
+                refresh = tokens.get("refresh_token")
+                cid = os.environ.get("KICK_CLIENT_ID") or app_cfg.get("client_id")
+                csec = os.environ.get("KICK_CLIENT_SECRET") or app_cfg.get("client_secret")
+                if not (refresh and cid and csec):
+                    raise
+                refreshed = api.refresh_access_token(cid, csec, refresh)
+                save_tokens(refreshed)
+                state = api.get_channel(slug)
             return state.start_time, state.broadcaster_user_id
     except Exception as exc:  # noqa: BLE001
         console.print(f"[yellow][warn] Kick channel lookup skipped: {exc}[/yellow]")
@@ -324,38 +339,44 @@ def publish_next(
 @app.command()
 def auth(
     client_id: Annotated[
-        str,
-        typer.Option(envvar="KICK_CLIENT_ID", prompt="Kick App Client ID", help="Kick Client ID."),
-    ],
+        str | None,
+        typer.Option(envvar="KICK_CLIENT_ID", help="Kick App Client ID."),
+    ] = None,
     client_secret: Annotated[
-        str,
-        typer.Option(
-            envvar="KICK_CLIENT_SECRET",
-            prompt="Kick App Client Secret",
-            hide_input=True,
-            help="Kick App Client Secret.",
-        ),
-    ],
-    redirect_uri: Annotated[
-        str, typer.Option(envvar="KICK_REDIRECT_URI")
-    ] = "http://localhost:8765/callback",
+        str | None,
+        typer.Option(envvar="KICK_CLIENT_SECRET", help="Kick App Client Secret."),
+    ] = None,
+    redirect_uri: Annotated[str | None, typer.Option(envvar="KICK_REDIRECT_URI")] = None,
     manual: Annotated[
         bool,
         typer.Option(help="Paste redirected callback URL manually instead of listening locally."),
     ] = False,
 ) -> None:
     """Authenticate with Kick Official Public API (OAuth 2.1 PKCE)."""
+    app_cfg = load_app_config() or {}
+    cid = (client_id or app_cfg.get("client_id") or "").strip()
+    if not cid:
+        cid = typer.prompt("Kick App Client ID").strip()
+    csec = (client_secret or app_cfg.get("client_secret") or "").strip()
+    if not csec:
+        csec = typer.prompt("Kick App Client Secret", hide_input=True).strip()
+    redir = (
+        redirect_uri or app_cfg.get("redirect_uri") or "http://localhost:8765/callback"
+    ).strip()
+
+    save_app_config(cid, csec, redir, channel_slug=app_cfg.get("channel_slug"))
+
     verifier, challenge = generate_pkce_pair()
     state = secrets.token_urlsafe(24)
-    url = build_authorize_url(client_id, redirect_uri, state, challenge)
+    url = build_authorize_url(cid, redir, state, challenge)
     console.print("Open this Kick OAuth URL in your browser and approve access:\n")
     console.print(url)
     webbrowser.open(url)
 
     callback_url: str | None = None
     if not manual:
-        console.print(f"\n[cyan][*] Waiting for callback on {redirect_uri} ...[/cyan]")
-        callback_url = capture_localhost_callback(redirect_uri)
+        console.print(f"\n[cyan][*] Waiting for callback on {redir} ...[/cyan]")
+        callback_url = capture_localhost_callback(redir)
     if callback_url is None:
         callback_url = typer.prompt("\nPaste the full redirected callback URL")
 
@@ -365,7 +386,7 @@ def auth(
         raise typer.BadParameter(str(exc)) from exc
 
     with KickApiClient() as api:
-        tokens = api.exchange_code(client_id, client_secret, redirect_uri, code, verifier)
+        tokens = api.exchange_code(cid, csec, redir, code, verifier)
     dest = save_tokens(tokens)
     console.print(f"[green][ok] Saved Kick OAuth tokens (0600):[/green] {dest}")
 

@@ -59,21 +59,56 @@ def build_authorize_url(
     return f"{KICK_AUTH_URL}?{params}"
 
 
+def default_config_dir() -> Path:
+    return Path.home() / ".config" / "kick-clipper"
+
+
 def default_token_path() -> Path:
-    return Path.home() / ".config" / "kick-clipper" / "tokens.json"
+    return default_config_dir() / "tokens.json"
 
 
-def save_tokens(tokens: dict, path: Path | None = None) -> Path:
-    dest = path or default_token_path()
+def default_app_config_path() -> Path:
+    return default_config_dir() / "app.json"
+
+
+def _write_private_json(payload: dict, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(dest.parent, 0o700)
-    dest.write_text(json.dumps(tokens, indent=2), encoding="utf-8")
+    dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     os.chmod(dest, 0o600)
     return dest
 
 
+def save_tokens(tokens: dict, path: Path | None = None) -> Path:
+    return _write_private_json(tokens, path or default_token_path())
+
+
 def load_tokens(path: Path | None = None) -> dict | None:
     src = path or default_token_path()
+    if not src.is_file():
+        return None
+    return json.loads(src.read_text(encoding="utf-8"))
+
+
+def save_app_config(
+    client_id: str,
+    client_secret: str,
+    redirect_uri: str = "http://localhost:8765/callback",
+    channel_slug: str | None = None,
+    path: Path | None = None,
+) -> Path:
+    payload = {
+        "client_id": client_id.strip(),
+        "client_secret": client_secret.strip(),
+        "redirect_uri": redirect_uri.strip(),
+    }
+    if channel_slug:
+        payload["channel_slug"] = channel_slug.strip()
+    return _write_private_json(payload, path or default_app_config_path())
+
+
+def load_app_config(path: Path | None = None) -> dict | None:
+    src = path or default_app_config_path()
     if not src.is_file():
         return None
     return json.loads(src.read_text(encoding="utf-8"))

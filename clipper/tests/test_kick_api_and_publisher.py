@@ -21,6 +21,8 @@ from kick_clipper.kick_api import (
     capture_localhost_callback,
     extract_oauth_code,
     generate_pkce_pair,
+    load_app_config,
+    save_app_config,
 )
 from kick_clipper.models import CueStatus, KickClipCue, SegmentRecord
 from kick_clipper.publisher import (
@@ -241,3 +243,18 @@ def test_capture_localhost_callback_receives_code_and_validates_state() -> None:
     assert extract_oauth_code(captured, expected_state) == "auth_code_99"
     with pytest.raises(ValueError, match="state mismatch"):
         extract_oauth_code(captured, "wrong_state")
+
+
+def test_save_and_load_app_config_sets_private_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg_path = tmp_path / "kick-clipper" / "app.json"
+    saved = save_app_config("cid_test", "sec_test", channel_slug="krish", path=cfg_path)
+    assert saved == cfg_path
+    assert (cfg_path.parent.stat().st_mode & 0o777) == 0o700
+    assert (cfg_path.stat().st_mode & 0o777) == 0o600
+    loaded = load_app_config(cfg_path)
+    assert loaded is not None
+    assert loaded["client_id"] == "cid_test"
+    assert loaded["channel_slug"] == "krish"
