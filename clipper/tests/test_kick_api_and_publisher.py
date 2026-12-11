@@ -81,6 +81,9 @@ def test_pkce_and_vod_offset_alignment() -> None:
     aligned = align_vod_offset(30.0, "2026-12-11T10:00:15Z", "2026-12-11T10:00:00Z")
     assert aligned == 45.0
 
+    # Kick API returns Go zero-time when offline -> must ignore and return TuckFeed offset.
+    assert align_vod_offset(30.0, "2026-12-11T10:00:15Z", "0001-01-01T00:00:00Z") == 30.0
+
 
 @respx.mock
 def test_kick_api_client_happy_and_error_paths() -> None:

@@ -122,12 +122,18 @@ def align_vod_offset(
     """Shift a TuckFeed stream offset to match Kick's VOD timeline when both timestamps exist."""
     if not tuckfeed_started_iso or not kick_stream_start_iso:
         return max(0.0, tuckfeed_offset_sec)
+    if kick_stream_start_iso.startswith("0001-"):
+        return max(0.0, tuckfeed_offset_sec)
     try:
         tf_dt = datetime.fromisoformat(tuckfeed_started_iso.replace("Z", "+00:00"))
         kick_dt = datetime.fromisoformat(kick_stream_start_iso.replace("Z", "+00:00"))
     except ValueError:
         return max(0.0, tuckfeed_offset_sec)
+    if kick_dt.year <= 1:
+        return max(0.0, tuckfeed_offset_sec)
     delta = (tf_dt - kick_dt).total_seconds()
+    if abs(delta) > 86_400:
+        return max(0.0, tuckfeed_offset_sec)
     return max(0.0, tuckfeed_offset_sec + delta)
 
 
@@ -295,11 +301,18 @@ class KickApiClient:
             raise LookupError(f"Kick channel not found: {slug}")
         ch = items[0]
         stream = ch.get("stream") or {}
+        is_live = bool(stream.get("is_live", False))
+        raw_start = stream.get("start_time") or None
+        start_time = (
+            raw_start
+            if (is_live and raw_start and not str(raw_start).startswith("0001-"))
+            else None
+        )
         return KickChannelState(
             broadcaster_user_id=int(ch["broadcaster_user_id"]),
             slug=str(ch["slug"]),
-            is_live=bool(stream.get("is_live", False)),
-            start_time=stream.get("start_time") or None,
+            is_live=is_live,
+            start_time=start_time,
             stream_title=str(ch.get("stream_title") or ""),
         )
 
