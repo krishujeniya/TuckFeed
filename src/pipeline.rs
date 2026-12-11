@@ -3,7 +3,7 @@ use crate::config::{
     MIN_BITRATE_KBPS, Result, SNAP_FFMPEG_LIB_DIRS, SNAP_LIBVA_DRIVERS_DIR, StreamOptions,
     StreamTarget, TuckError, WINDOW_FEED_SIZE, adb_serial_regex, default_scrcpy_bin, dev_dri_regex,
     dev_video_regex, display_regex, home_dir, pulse_source_regex, resolve_adb_bin,
-    resolve_ffmpeg_bin, resolve_libzmq_path, verify_private_path,
+    resolve_ffmpeg_bin, resolve_libzmq_path, validate_tee_safe_path, verify_private_path,
 };
 use crate::slates::{
     SlateKind, banner_bar_height, ensure_banner_image, ensure_slate_image, load_brand_config,
@@ -295,6 +295,7 @@ pub struct FfmpegBuildInput<'a> {
     pub video_sock: Option<&'a Path>,
     pub audio_sock: Option<&'a Path>,
     pub win_pipe: Option<&'a Path>,
+    pub session_dir: Option<&'a Path>,
     pub ffmpeg_bin: &'a Path,
     pub encoder: &'a str,
     pub loglevel: &'a str,
@@ -693,14 +694,25 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             opts.ca_file.to_string_lossy().into_owned(),
         ]);
     }
-    if targets.len() == 1 {
+    if targets.len() == 1 && inp.session_dir.is_none() {
         cmd.extend(["-f".into(), "flv".into(), targets[0].full_url()]);
     } else {
-        let tee_spec = targets
+        let mut tee_branches: Vec<String> = targets
             .iter()
             .map(|t| format!("[f=flv:onfail=ignore]{}", t.full_url()))
-            .collect::<Vec<_>>()
-            .join("|");
+            .collect();
+        if let Some(sdir) = inp.session_dir {
+            validate_tee_safe_path(sdir)?;
+            let seg_sec = opts.segment_sec.clamp(5, 120);
+            let csv_path = sdir.join("segments.csv");
+            let seg_pat = sdir.join("seg_%05d.ts");
+            tee_branches.push(format!(
+                "[f=segment:segment_time={seg_sec}:segment_format=mpegts:segment_list={}:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]{}",
+                csv_path.display(),
+                seg_pat.display(),
+            ));
+        }
+        let tee_spec = tee_branches.join("|");
         cmd.extend(["-flags".into(), "+global_header".into(), "-f".into(), "tee".into(), tee_spec]);
     }
     Ok(cmd)
@@ -1099,6 +1111,9 @@ mod tests {
             outro_path: PathBuf::from("/tmp/outro.png"),
             intro_sec: 4.0,
             outro_sec: 5.0,
+            record_session: false,
+            clip_dir: None,
+            segment_sec: 20,
         }
     }
 
@@ -1123,6 +1138,7 @@ mod tests {
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                session_dir: None,
                 ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
                 encoder: "h264_vaapi",
                 loglevel: "error",
@@ -1135,6 +1151,28 @@ mod tests {
         assert!(joined.contains("flags=fast_bilinear:force_original_aspect_ratio=decrease"));
         assert!(joined.contains("[0:a][7:a]amix=inputs=2:duration=longest:normalize=0[amixout]"));
         assert!(joined.contains("[6:v]format=yuv420p[cam];[base][cam]overlay=W-w-16:16:shortest=1,format=nv12[live]"));
+
+        // Local session recording adds crash-safe MPEG-TS segment tee branch alongside Kick RTMPS
+        let rec_cmd = build_ffmpeg_command(
+            &opts,
+            std::slice::from_ref(&target),
+            &FfmpegBuildInput {
+                monitor_source: None,
+                mic_source: Some("alsa_input.pci-0000_02_00.6.pro-input-0"),
+                pipe_path: Some(Path::new("/run/user/1000/mobile.mkv")),
+                video_sock: Some(Path::new("/run/user/1000/v.sock")),
+                audio_sock: Some(Path::new("/run/user/1000/a.sock")),
+                win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                session_dir: Some(Path::new("/tmp/tuckfeed_sess_1")),
+                ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
+                encoder: "h264_vaapi",
+                loglevel: "error",
+            },
+        )
+        .unwrap();
+        let rec_joined = rec_cmd.join(" ");
+        assert!(rec_joined.contains("-f tee"));
+        assert!(rec_joined.contains("[f=segment:segment_time=20:segment_format=mpegts:segment_list=/tmp/tuckfeed_sess_1/segments.csv:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]/tmp/tuckfeed_sess_1/seg_%05d.ts"));
 
         // Multi-target Kick + YouTube uses FFmpeg tee muxer + libx264 fallback
         let yt_target = StreamTarget {
@@ -1155,6 +1193,7 @@ mod tests {
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                session_dir: None,
                 ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
                 encoder: "libx264",
                 loglevel: "error",
@@ -1179,6 +1218,7 @@ mod tests {
                     video_sock: Some(Path::new("/tmp/v")),
                     audio_sock: Some(Path::new("/tmp/a")),
                     win_pipe: None,
+                    session_dir: None,
                     ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
                     encoder: "h264_vaapi",
                     loglevel: "error",

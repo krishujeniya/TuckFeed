@@ -16,6 +16,7 @@ fn cli_validation_rejects_bad_flags_and_bounds() {
     assert_eq!(run_cli_with(["tuckfeed", "--outro-sec", "-1"]), 2);
     assert_eq!(run_cli_with(["tuckfeed", "--no-scrcpy", "--mode", "pipe"]), 2);
     assert_eq!(run_cli_with(["tuckfeed", "--display", ":0.0;rm"]), 2);
+    assert_eq!(run_cli_with(["tuckfeed", "--segment-sec", "2"]), 2);
 }
 
 #[test]
@@ -79,6 +80,9 @@ fn integration_full_command_generation_and_privacy_isolation() {
         outro_path: PathBuf::from("/tmp/out.png"),
         intro_sec: 4.0,
         outro_sec: 5.0,
+        record_session: true,
+        clip_dir: None,
+        segment_sec: 20,
     };
 
     let sc = build_scrcpy_command(&opts, Some(Path::new("/tmp/m.mkv"))).unwrap();
@@ -94,13 +98,16 @@ fn integration_full_command_generation_and_privacy_isolation() {
             video_sock: Some(Path::new("/tmp/v.sock")),
             audio_sock: Some(Path::new("/tmp/a.sock")),
             win_pipe: Some(Path::new("/tmp/win.yuv")),
+            session_dir: Some(Path::new("/tmp/tuck_sess")),
             ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
             encoder: "h264_vaapi",
             loglevel: "error",
         },
     )
     .unwrap();
-    assert!(ff.join(" ").contains("streamselect@privacy=inputs=5:map=2"));
+    let ff_joined = ff.join(" ");
+    assert!(ff_joined.contains("streamselect@privacy=inputs=5:map=2"));
+    assert!(ff_joined.contains("segment_time=20:segment_format=mpegts"));
 
     // Multi-target Kick + YouTube config with --allow-insecure-rtmp
     let multi_cfg = td.join("multi.json");

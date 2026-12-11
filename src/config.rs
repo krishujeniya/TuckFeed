@@ -35,6 +35,7 @@ pub const DEFAULT_CA_FILE: &str = "/etc/ssl/certs/ca-certificates.crt";
 pub const DEFAULT_ADB_BIN: &str = "/usr/bin/adb";
 pub const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
 pub const DEFAULT_CAM_DEVICE: &str = "/dev/video0";
+pub const DEFAULT_SEGMENT_SEC: u32 = 20;
 
 pub const IGNORED_STACK_TYPES: &[&str] = &["_NET_WM_WINDOW_TYPE_DESKTOP", "_NET_WM_WINDOW_TYPE_DOCK"];
 pub const ISOLATED_IGNORED_TYPES: &[&str] = &[
@@ -122,6 +123,9 @@ pub struct StreamOptions {
     pub outro_path: PathBuf,
     pub intro_sec: f64,
     pub outro_sec: f64,
+    pub record_session: bool,
+    pub clip_dir: Option<PathBuf>,
+    pub segment_sec: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +249,86 @@ pub fn default_ad_dir() -> PathBuf {
         return user_brand;
     }
     project_root().join("assets").join("brand")
+}
+
+pub fn default_clip_sessions_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("tuckfeed").join("sessions");
+    }
+    home_dir().join(".local").join("share").join("tuckfeed").join("sessions")
+}
+
+pub fn scene_label(scene: u8) -> &'static str {
+    match scene {
+        SCENE_LIVE => "live",
+        SCENE_COMING_SOON => "coming_soon",
+        SCENE_INTRO => "intro",
+        SCENE_OUTRO => "outro",
+        SCENE_WINDOW => "window",
+        _ => "unknown",
+    }
+}
+
+pub fn format_utc_iso_and_stamp(now: std::time::SystemTime) -> (String, String, u128) {
+    let dur = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Civil-from-days algorithm (UTC Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    let iso = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z");
+    let stamp = format!("{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}");
+    (iso, stamp, dur.as_millis())
+}
+
+pub fn validate_tee_safe_path(path: &Path) -> Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains([':', '|', '[', ']', '\'', '"', '\n', '\r']) {
+        return Err(TuckError::Validation(format!(
+            "Unsafe characters in session path for FFmpeg tee: {raw}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn prepare_session_dir(base: &Path, now: std::time::SystemTime, pid: u32) -> Result<PathBuf> {
+    validate_tee_safe_path(base)?;
+    if let Ok(meta) = fs::symlink_metadata(base)
+        && meta.file_type().is_symlink()
+    {
+        return Err(TuckError::Validation(format!(
+            "Refusing symlink clip directory: {}",
+            base.display()
+        )));
+    }
+    fs::create_dir_all(base)
+        .map_err(|e| TuckError::Runtime(format!("Failed creating clip dir {}: {e}", base.display())))?;
+    fs::set_permissions(base, fs::Permissions::from_mode(0o700))
+        .map_err(|e| TuckError::Runtime(format!("Failed chmod 700 on {}: {e}", base.display())))?;
+    let (_, stamp, _) = format_utc_iso_and_stamp(now);
+    let sess = base.join(format!("session_{stamp}_{pid}"));
+    validate_tee_safe_path(&sess)?;
+    fs::create_dir_all(&sess)
+        .map_err(|e| TuckError::Runtime(format!("Failed creating session dir {}: {e}", sess.display())))?;
+    fs::set_permissions(&sess, fs::Permissions::from_mode(0o700))
+        .map_err(|e| TuckError::Runtime(format!("Failed chmod 700 on {}: {e}", sess.display())))?;
+    Ok(sess)
 }
 
 pub fn default_scrcpy_bin() -> PathBuf {
@@ -584,5 +668,19 @@ mod tests {
         assert!(host_allowed("live.kick.com", &[]));
         assert!(host_allowed("a.rtmps.youtube.com", &[]));
         assert!(!host_allowed("live.twitch.tv", &[]));
+    }
+
+    #[test]
+    fn prepares_private_session_dir_and_rejects_unsafe_paths() {
+        let td = temp_dir("sess");
+        let sess = prepare_session_dir(&td, UNIX_EPOCH, 42).unwrap();
+        assert!(sess.ends_with("session_19700101_000000_42"));
+        assert_eq!(fs::metadata(&sess).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(prepare_session_dir(&td.join("bad:dir"), UNIX_EPOCH, 1).is_err());
+
+        let sym = td.join("sym_clips");
+        std::os::unix::fs::symlink(&td, &sym).unwrap();
+        assert!(prepare_session_dir(&sym, UNIX_EPOCH, 1).is_err());
+        let _ = fs::remove_dir_all(&td);
     }
 }

@@ -1,9 +1,10 @@
 use crate::config::{
     ALLOWED_ENCODERS, ALLOWED_FIT_MODES, ALLOWED_RESOLUTIONS, DEFAULT_CA_FILE, DEFAULT_CAM_DEVICE,
-    DEFAULT_VAAPI_DEVICE, Result, SCENE_COMING_SOON, SCENE_INTRO, SCENE_LIVE, SCENE_OUTRO,
-    SCENE_WINDOW, SelectableWindow, StreamOptions, StreamTarget, TuckError, config_dir,
-    default_ad_dir, display_regex, generated_assets_dir, load_stream_targets, redact_secrets,
-    resolve_default_config_path,
+    DEFAULT_SEGMENT_SEC, DEFAULT_VAAPI_DEVICE, Result, SCENE_COMING_SOON, SCENE_INTRO, SCENE_LIVE,
+    SCENE_OUTRO, SCENE_WINDOW, SelectableWindow, StreamOptions, StreamTarget, TuckError,
+    config_dir, default_ad_dir, default_clip_sessions_dir, display_regex,
+    format_utc_iso_and_stamp, generated_assets_dir, load_stream_targets, prepare_session_dir,
+    redact_secrets, resolve_default_config_path, scene_label,
 };
 use crate::feeder::WindowPipeFeeder;
 use crate::pipeline::{
@@ -192,8 +193,120 @@ pub fn render_dashboard(
     }
     lines.push("-".repeat(68));
     lines.push(format!("  State: {status_reason}"));
-    lines.push("  Keys : [1-9] Select Screen   [r] Refresh List   [q] Outro & Stop".into());
+    lines.push("  Keys : [1-9] Select Screen   [m] Mark Clip   [r] Refresh List   [q] Outro & Stop".into());
     format!("{}\n", lines.join("\n"))
+}
+
+pub struct SessionLogger {
+    dir: PathBuf,
+    started_at: Instant,
+    events_file: Mutex<fs::File>,
+}
+
+impl SessionLogger {
+    pub fn create(base_dir: &Path, opts: &StreamOptions, targets: &[StreamTarget]) -> Result<Self> {
+        let now = SystemTime::now();
+        let sess_dir = prepare_session_dir(base_dir, now, std::process::id())?;
+        let (started_iso, _, started_epoch_ms) = format_utc_iso_and_stamp(now);
+        let target_names: Vec<&str> = targets.iter().map(|t| t.name.as_str()).collect();
+        let meta = serde_json::json!({
+            "version": 1,
+            "started_iso": started_iso,
+            "started_epoch_ms": started_epoch_ms,
+            "resolution": opts.resolution,
+            "fps": opts.fps,
+            "segment_sec": opts.segment_sec.clamp(5, 120),
+            "targets": target_names,
+        });
+        let meta_path = sess_dir.join("session.json");
+        let meta_txt = serde_json::to_string_pretty(&meta)
+            .map_err(|e| TuckError::Runtime(format!("Failed serializing session metadata: {e}")))?;
+        fs::write(&meta_path, meta_txt)
+            .map_err(|e| TuckError::Runtime(format!("Failed writing {}: {e}", meta_path.display())))?;
+        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", meta_path.display())))?;
+
+        let events_path = sess_dir.join("events.jsonl");
+        let events_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&events_path)
+            .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", events_path.display())))?;
+        fs::set_permissions(&events_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", events_path.display())))?;
+
+        let logger = Self {
+            dir: sess_dir,
+            started_at: Instant::now(),
+            events_file: Mutex::new(events_file),
+        };
+        logger.append_json(serde_json::json!({
+            "type": "stream_start",
+            "offset_sec": 0.0,
+            "ts_ms": started_epoch_ms,
+        }));
+        Ok(logger)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn elapsed_sec(&self) -> f64 {
+        (self.started_at.elapsed().as_secs_f64() * 1000.0).round() / 1000.0
+    }
+
+    fn now_ms() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    }
+
+    fn append_json(&self, val: serde_json::Value) {
+        if let Ok(mut fd) = self.events_file.lock() {
+            let _ = writeln!(fd, "{val}");
+            let _ = fd.flush();
+        }
+    }
+
+    pub fn log_scene(&self, scene: u8) {
+        self.append_json(serde_json::json!({
+            "type": "scene",
+            "offset_sec": self.elapsed_sec(),
+            "scene": scene,
+            "label": scene_label(scene),
+            "ts_ms": Self::now_ms(),
+        }));
+    }
+
+    pub fn log_mark(&self, scene: i16, note: &str) -> f64 {
+        let offset = self.elapsed_sec();
+        self.append_json(serde_json::json!({
+            "type": "mark",
+            "offset_sec": offset,
+            "scene": scene,
+            "note": note,
+            "ts_ms": Self::now_ms(),
+        }));
+        offset
+    }
+
+    pub fn log_stop(&self) {
+        self.append_json(serde_json::json!({
+            "type": "stream_stop",
+            "offset_sec": self.elapsed_sec(),
+            "ts_ms": Self::now_ms(),
+        }));
+    }
+}
+
+fn format_hms(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    format!("{h:02}:{m:02}:{s:02}")
 }
 
 fn draw_dashboard(text: &str, use_ansi: bool) {
@@ -218,6 +331,7 @@ pub struct GuardLoopContext<'a> {
     pub quit_requested: &'a AtomicBool,
     pub skip_outro: &'a AtomicBool,
     pub status_errors: &'a Mutex<Vec<String>>,
+    pub session_logger: Option<&'a SessionLogger>,
     pub on_outro_done: &'a dyn Fn(),
 }
 
@@ -234,6 +348,7 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         quit_requested,
         skip_outro,
         status_errors,
+        session_logger,
         on_outro_done,
     } = ctx;
     let use_ansi = io::stdout().is_terminal();
@@ -262,6 +377,9 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         }
         if ctrl.set_scene(ready_scene, ready_audio) {
             handshake_ok = true;
+            if let Some(lg) = session_logger {
+                lg.log_scene(ready_scene);
+            }
             break;
         }
         thread::sleep(Duration::from_millis(150));
@@ -306,6 +424,7 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
 
     let mut current_scene: i16 = if handshake_ok { i16::from(ready_scene) } else { -1 };
     let mut last_refresh = Instant::now();
+    let mut mark_flash: Option<(String, Instant)> = None;
 
     while !stopping.load(Ordering::Relaxed)
         && !quit_requested.load(Ordering::Relaxed)
@@ -319,6 +438,20 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         while let Ok(key) = key_rx.try_recv() {
             match key {
                 'r' => refresh_requested = true,
+                'm' => {
+                    if let Some(lg) = session_logger {
+                        let off = lg.log_mark(current_scene, "manual_hotkey");
+                        mark_flash = Some((
+                            format!("Highlight marked at {}", format_hms(off)),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                    } else {
+                        mark_flash = Some((
+                            "Pass --record-session to enable highlight markers".into(),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                    }
+                }
                 '1' => {
                     wanted_slot = 1;
                     selected_wid = None;
@@ -385,6 +518,17 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
             && ctrl.set_scene(target_scene, audio_on || opts.keep_audio_on_brb)
         {
             current_scene = i16::from(target_scene);
+            if let Some(lg) = session_logger {
+                lg.log_scene(target_scene);
+            }
+        }
+
+        if let Some((msg, until)) = &mark_flash {
+            if Instant::now() < *until {
+                reason = msg.clone();
+            } else {
+                mark_flash = None;
+            }
         }
 
         if let Ok(errs) = status_errors.lock()
@@ -437,6 +581,9 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
             {
                 if !outro_applied {
                     outro_applied = ctrl.set_scene(SCENE_OUTRO, false);
+                    if outro_applied && let Some(lg) = session_logger {
+                        lg.log_scene(SCENE_OUTRO);
+                    }
                 }
                 thread::sleep(Duration::from_millis(50));
             }
@@ -592,6 +739,15 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         None
     };
 
+    let session_logger = if opts.record_session {
+        let base_dir = opts.clip_dir.clone().unwrap_or_else(default_clip_sessions_dir);
+        let lg = Arc::new(SessionLogger::create(&base_dir, opts, targets)?);
+        println!("[ok] Recording live clip session: {}", lg.dir().display());
+        Some(lg)
+    } else {
+        None
+    };
+
     let ff_cmd = build_ffmpeg_command(
         opts,
         targets,
@@ -602,6 +758,7 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             video_sock: video_sock.as_deref(),
             audio_sock: audio_sock.as_deref(),
             win_pipe: win_pipe.as_deref(),
+            session_dir: session_logger.as_deref().map(SessionLogger::dir),
             ffmpeg_bin: &preflight.ffmpeg_bin,
             encoder: &preflight.encoder,
             loglevel: "error",
@@ -630,6 +787,7 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     let st_c = Arc::clone(&stopping);
     let priv_flag = opts.privacy_shield;
     let key_tx_cb = key_tx.clone();
+    let lg_key = session_logger.clone();
     let mut key_listener = KeyListener::start(
         Arc::clone(&stopping),
         Arc::new(move |ch| {
@@ -641,6 +799,11 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
                     unsafe {
                         libc::kill(ff_pid, libc::SIGTERM);
                     }
+                }
+            } else if ch == 'm' && !priv_flag {
+                if let Some(lg) = &lg_key {
+                    let off = lg.log_mark(i16::from(SCENE_LIVE), "manual_hotkey");
+                    println!("\n[mark] Highlight marked at {}", format_hms(off));
                 }
             } else {
                 let _ = key_tx_cb.send(ch);
@@ -659,6 +822,7 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         let se_c = Arc::clone(&scrcpy_exited);
         let errs_c = Arc::clone(&status_errors);
         let feeder_c = feeder.clone();
+        let lg_guard = session_logger.clone();
         Some(thread::spawn(move || {
             for _ in 0..120 {
                 if st_c.load(Ordering::Relaxed) || GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
@@ -691,6 +855,7 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
                 quit_requested: &qr_c,
                 skip_outro: &so_c,
                 status_errors: &errs_c,
+                session_logger: lg_guard.as_deref(),
                 on_outro_done: &move || {
                     done_stop.store(true, Ordering::Release);
                     unsafe {
@@ -770,6 +935,9 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     }
     if let Some(h) = stderr_handle {
         let _ = h.join();
+    }
+    if let Some(lg) = &session_logger {
+        lg.log_stop();
     }
 
     if quit_requested.load(Ordering::Relaxed) && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
@@ -916,6 +1084,12 @@ pub struct CliArgs {
     social: Vec<String>,
     #[arg(long)]
     yes: bool,
+    #[arg(long)]
+    record_session: bool,
+    #[arg(long)]
+    clip_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = DEFAULT_SEGMENT_SEC)]
+    segment_sec: u32,
 }
 
 pub fn run_cli_with<I, T>(itr: I) -> i32
@@ -1107,6 +1281,9 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
     if !crate::config::ALLOWED_FPS.contains(&args.fps) {
         return Err(TuckError::Validation("--fps must be 30 or 60".into()));
     }
+    if !(5..=120).contains(&args.segment_sec) {
+        return Err(TuckError::Validation("--segment-sec must be between 5 and 120".into()));
+    }
 
     let mode_s = args.mode.as_str().to_string();
     let (sw, sh) = detect_x11_screen_size(&display)?;
@@ -1159,6 +1336,9 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         outro_path: args.outro.unwrap_or_else(|| gen_dir.join("outro.png")),
         intro_sec: args.intro_sec,
         outro_sec: args.outro_sec,
+        record_session: args.record_session || args.clip_dir.is_some(),
+        clip_dir: args.clip_dir,
+        segment_sec: args.segment_sec,
     };
 
     println!("[ok] Profile: {resolved_res}@{} CBR {}k (fit={})", opts.fps, opts.bitrate_kbps, opts.fit_mode);
@@ -1355,7 +1535,16 @@ mod tests {
             outro_path: PathBuf::from("/tmp/out.png"),
             intro_sec: 0.1,
             outro_sec: 0.1,
+            record_session: false,
+            clip_dir: None,
+            segment_sec: 20,
         };
+
+        let sess_td = std::env::temp_dir().join(format!(
+            "tuckfeed_ui_sess_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let logger = SessionLogger::create(&sess_td, &opts, &[]).unwrap();
 
         thread::scope(|s| {
             let q_c = Arc::clone(&quit);
@@ -1365,6 +1554,7 @@ mod tests {
             let st_r = &stopping;
             let sk_r = &skip;
             let err_r = &errs;
+            let lg_r = &logger;
             s.spawn(move || {
                 run_privacy_guard_loop(GuardLoopContext {
                     opts: opts_r,
@@ -1378,6 +1568,7 @@ mod tests {
                     quit_requested: &q_c,
                     skip_outro: sk_r,
                     status_errors: err_r,
+                    session_logger: Some(lg_r),
                     on_outro_done: &|| {},
                 });
             });
@@ -1386,13 +1577,22 @@ mod tests {
             thread::sleep(Duration::from_millis(120));
             *insp.mode.lock().unwrap() = 0; // Leave terminal -> Mobile resumes
             thread::sleep(Duration::from_millis(120));
+            let _ = tx.send('m'); // Manual highlight mark
+            thread::sleep(Duration::from_millis(80));
             let _ = tx.send('3'); // Select Web Browser [3]
             thread::sleep(Duration::from_millis(120));
             quit.store(true, Ordering::Release); // Quit -> Auto Outro
         });
+        logger.log_stop();
 
         let seq: Vec<u8> = ctrl.calls.lock().unwrap().iter().map(|c| c.0).collect();
         assert_eq!(seq, vec![SCENE_INTRO, SCENE_LIVE, SCENE_COMING_SOON, SCENE_LIVE, SCENE_WINDOW, SCENE_OUTRO]);
+        let ev_text = fs::read_to_string(logger.dir().join("events.jsonl")).unwrap();
+        assert!(ev_text.contains("\"type\":\"stream_start\""));
+        assert!(ev_text.contains("\"label\":\"coming_soon\""));
+        assert!(ev_text.contains("\"type\":\"mark\""));
+        assert!(ev_text.contains("\"type\":\"stream_stop\""));
+        let _ = fs::remove_dir_all(&sess_td);
         let _ = CString::new("ok");
     }
 }
