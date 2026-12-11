@@ -1,8 +1,11 @@
 # Architecture
 
-`TuckFeed` uses a single long-lived TLS-verified RTMPS VA-API pipeline in FFmpeg controlled dynamically over ZeroMQ IPC, paired with an isolated `scrcpy` MKV pipe and an on-demand X11 window feeder.
+TuckFeed splits live broadcasting and real-time Kick clipping into two decoupled modules under one repository:
 
-## Scene Pipeline (`streamselect@privacy=inputs=5`)
+- **`streamer/` (`tuckfeed`, Rust):** Single long-lived TLS-verified RTMPS pipeline in FFmpeg controlled dynamically over ZeroMQ IPC, paired with an isolated `scrcpy` MKV pipe, an on-demand X11 window feeder, and a zero-reencode `-f tee` segment branch (`--record-session`).
+- **`clipper/` (`kick-clipper`, Python `uv`):** Real-time tailer over `streamer`'s rolling 20-second MPEG-TS segments (`segments.csv` + `events.jsonl`), combining deterministic display (`scdet`) and audio (`astats`) gates with **`agy` CLI** multimodal evaluation to cut `10–180s` Kick clips.
+
+## 1. Streamer Scene Pipeline (`streamselect@privacy=inputs=5`)
 
 | Scene Index | Source | Notes |
 | --- | --- | --- |
@@ -12,11 +15,14 @@
 | `3` | `[outro]` | Auto `THANKS FOR WATCHING` slate on `q` (`--outro-sec`, default `5s`) |
 | `4` | `[win]` | Persistent `1280x720 yuv420p` `win.yuv` FIFO fed by `WindowPipeFeeder` |
 
-## Zero-Disconnect Switching & Low CPU Design
-- Selecting **`[1] Coming Soon`** or **`[2] Mobile Screen`** runs **zero `x11grab` captures**; `WindowPipeFeeder` emits a `2 fps` pre-allocated black frame so `[win]` timestamps remain valid at `<0.1%` CPU.
-- Selecting **`[3]`–`[9]`** launches an on-demand `ffmpeg -f x11grab -window_id <wid> -framerate 24` helper writing black-padded `1280x720 yuv420p` frames into `win.yuv`. Main FFmpeg scales with `flags=fast_bilinear` into `1080p60` CBR VA-API without interrupting RTMPS.
-- `ZmqFilterController` dynamically loads `libzmq.so.5` via `dlopen` (`ZMQ_REQ_CORRELATE`, `ZMQ_REQ_RELAXED`) with automatic socket reconnect recovery to eliminate `EFSM` deadlocks.
+### Zero-Disconnect Switching & Strict Privacy Curtain
+- Selecting **`[1] Coming Soon`** or **`[2] Mobile Screen`** runs zero `x11grab` captures; `WindowPipeFeeder` emits a `2 fps` pre-allocated black frame at `<0.1%` CPU.
+- Whenever any terminal window opens, gains focus, or covers the active window, `evaluate_scene_policy` switches immediately to **`[1] Coming Soon`** and logs the transition to `events.jsonl`.
 
-## Strict Terminal Privacy Guard
-- `X11Inspector` reads `WM_CLASS` (`_NET_CLIENT_LIST_STACKING` + `_NET_ACTIVE_WINDOW`), filtering out terminals from `[3]`–`[9]` and sanitizing open apps to generic labels (`Web Browser`, `Code Editor`, `File Manager`, etc.).
-- Whenever **any** terminal window opens, gains focus, or covers the active/selected window, `evaluate_scene_policy` switches immediately to **`[1] Coming Soon`**.
+## 2. Live Clipper Pipeline (`clipper/`)
+
+1. **Zero-Reencode Segment Tee (`streamer`):** `--record-session` adds `[f=segment:segment_time=20:segment_format=mpegts:segment_list=segments.csv:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]` to FFmpeg's `-f tee` output (`onfail=ignore` ensures disk issues never drop the live Kick RTMPS stream).
+2. **Privacy Exclusion (`tuckfeed_watch.py`):** Subtracts every `[1] Coming Soon`, `[2] Intro`, and `[3] Outro` interval (with `2s` padding) before any signal or AI step runs.
+3. **Display + Audio Gate (`display_signals.py`):** Runs `ffmpeg` `scdet` (scene cuts/motion) and `astats` (`Overall.RMS_level` loudness spikes) plus manual `m` markers to select candidate windows and render a `1fps` display contact sheet + `480p` preview `.mp4`.
+4. **`agy` Multimodal Judge (`agy_judge.py`):** Calls `agy --model gemini-4-hydrogen-medium --disable-slash-commands --output-format json --json-schema ... --print=...` exclusively (zero external AI APIs), clamps durations to Kick's `10–180s` bounds, and enforces Kick's `60s` clip cooldown.
+5. **Kick Publishing Boundary (`publisher.py` & `kick_api.py`):** Kick's Official Public API (`api.kick.com/public/v1`) has no clip-creation endpoint yet (`KickEngineering/KickDevDocs#71`), so `LocalQueuePublisher` cuts lossless `.mp4` clips, aligns timestamps to Kick's `stream.start_time`, sends desktop notifications, copies titles to clipboard, and leaves a `KickApiClipPublisher` adapter ready for when Kick ships official clip creation.

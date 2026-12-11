@@ -1,0 +1,43 @@
+[project]
+name = "kick-clipper"
+version = "0.1.0"
+description = "Real-time display-aware Kick livestream clipper for TuckFeed orchestrated exclusively by agy CLI and ffmpeg."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "httpx>=0.28.1",
+    "pydantic>=2.11.0",
+    "rich>=14.0.0",
+    "typer>=0.15.0",
+]
+
+[project.scripts]
+kick-clipper = "kick_clipper.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kick_clipper"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "respx>=0.22.0",
+    "ruff>=0.11.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["S603", "S607"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106", "S108"]

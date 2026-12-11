@@ -1,18 +1,34 @@
-# Rust build artifacts
-target/
+# Rust streamer build & generated assets
+streamer/target/
+streamer/assets/generated/
+streamer/assets/test_img/
+streamer/config/local/
+*.key
+*.pem
+
+# Python clipper environment & outputs
+clipper/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+clips_output/
+sessions/
+*.mp4
+*.mkv
+*.ts
 
 # Secrets & local runtime credentials
 .env
 .env.*
-config/local/
-*.key
-*.pem
+!.env.example
+tokens.json
+.tokens.json
 
-# Dynamically generated slates, banners, and locks
-assets/generated/
-assets/test_img/
+# Lockfiles (preserve streamer/Cargo.lock & clipper/uv.lock)
 *.lock
 !Cargo.lock
+!uv.lock
 
 # Editor / Agent metadata
 GEMINI.md

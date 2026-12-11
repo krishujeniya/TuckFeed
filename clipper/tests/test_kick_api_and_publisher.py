@@ -1,0 +1,161 @@
+"""Tests for Kick Official Public API client, alignment, cutting, and Publish Queue."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+import respx
+
+from kick_clipper.display_signals import resolve_ffmpeg_bin
+from kick_clipper.kick_api import (
+    KICK_API_BASE,
+    KICK_TOKEN_URL,
+    KickApiClient,
+    align_vod_offset,
+    build_authorize_url,
+    generate_pkce_pair,
+)
+from kick_clipper.models import CueStatus, KickClipCue, SegmentRecord
+from kick_clipper.publisher import (
+    KickApiClipPublisher,
+    LocalQueuePublisher,
+    cut_final_mp4,
+    load_queue,
+    mark_cue_status,
+)
+
+
+def _build_local_ts(dest: Path, duration_sec: int = 12) -> Path:
+    ff = resolve_ffmpeg_bin()
+    subprocess.run(
+        [
+            ff,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"testsrc=size=320x180:rate=30:duration={duration_sec}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=440:sample_rate=48000:duration={duration_sec}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            "-f",
+            "mpegts",
+            str(dest),
+        ],
+        check=True,
+        timeout=30,
+    )
+    return dest
+
+
+def test_pkce_and_vod_offset_alignment() -> None:
+    verifier, challenge = generate_pkce_pair()
+    assert len(verifier) >= 43
+    assert "=" not in challenge
+    url = build_authorize_url("cid_1", "http://localhost:8765/cb", "st_1", challenge)
+    assert "code_challenge_method=S256" in url
+    assert "scope=user%3Aread+channel%3Aread+chat%3Awrite" in url
+
+    # TuckFeed started 15s after Kick stream started -> offset 30s maps to 45s on Kick VOD.
+    aligned = align_vod_offset(30.0, "2026-12-11T10:00:15Z", "2026-12-11T10:00:00Z")
+    assert aligned == 45.0
+
+
+@respx.mock
+def test_kick_api_client_happy_and_error_paths() -> None:
+    respx.post(KICK_TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={"access_token": "tok_live", "refresh_token": "ref_1", "expires_in": 3600},
+        )
+    )
+    respx.get(f"{KICK_API_BASE}/channels").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": [
+                    {
+                        "broadcaster_user_id": 999,
+                        "slug": "krish_live",
+                        "stream_title": "Ranked Mobile Grind",
+                        "stream": {"is_live": True, "start_time": "2026-12-11T10:00:00Z"},
+                    }
+                ]
+            },
+        )
+    )
+    respx.post(f"{KICK_API_BASE}/chat").mock(
+        return_value=httpx.Response(200, json={"data": {"is_sent": True}})
+    )
+
+    with KickApiClient() as api:
+        tokens = api.exchange_code("cid", "csec", "http://localhost/cb", "code1", "ver1")
+        assert tokens["access_token"] == "tok_live"
+        ch = api.get_channel("krish_live")
+        assert ch.broadcaster_user_id == 999
+        assert ch.is_live is True
+        chat_res = api.send_chat_message(999, "Clip ready!")
+        assert chat_res["data"]["is_sent"] is True
+
+    respx.get(f"{KICK_API_BASE}/channels").mock(
+        return_value=httpx.Response(401, json={"message": "Unauthorized"})
+    )
+    with KickApiClient(access_token="bad_tok") as bad_api:
+        with pytest.raises(httpx.HTTPStatusError):
+            bad_api.get_channel("krish_live")
+
+
+def test_cut_final_mp4_and_publish_queue_lifecycle(tmp_path) -> None:
+    seg_path = _build_local_ts(tmp_path / "seg_00000.ts", duration_sec=12)
+    seg = SegmentRecord(filename="seg_00000.ts", path=seg_path, start_sec=0.0, end_sec=12.0)
+
+    mp4 = cut_final_mp4(
+        [seg],
+        start_sec=0.0,
+        end_sec=11.0,
+        out_path=tmp_path / "out" / "clip_0_11.mp4",
+        workdir=tmp_path / "work",
+    )
+    assert mp4.is_file() and mp4.stat().st_size > 1000
+
+    cue = KickClipCue(
+        clip_id="clip_0_11",
+        start_sec=0.0,
+        end_sec=11.0,
+        duration_sec=11.0,
+        title="Insane Play",
+        hook_reason="Audio + scene burst",
+        confidence=0.9,
+        triggers=["audio_rms_spike"],
+        kick_vod_timestamp="00:00:00",
+        kick_vod_end_timestamp="00:00:11",
+        local_mp4_path=mp4,
+    )
+    pub = LocalQueuePublisher(tmp_path / "out", notify=False, clipboard=False)
+    pub.publish_cue(cue)
+
+    assert (tmp_path / "out" / "publish_guide.md").is_file()
+    loaded = load_queue(tmp_path / "out" / "publish_queue.json")
+    assert len(loaded) == 1
+    assert loaded[0].status == CueStatus.PENDING
+
+    updated = mark_cue_status(tmp_path / "out", "clip_0_11", CueStatus.PUBLISHED)
+    assert updated.status == CueStatus.PUBLISHED
+
+    with pytest.raises(NotImplementedError, match="KickDevDocs#71"):
+        KickApiClipPublisher().publish_cue(cue)

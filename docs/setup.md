@@ -3,80 +3,66 @@
 ## What You Need
 - **Linux X11 desktop**
 - **FFmpeg** (with `libzmq` and H.264 support), **scrcpy**, and **adb** (for Android mobile screen streaming)
-- **Rust (`cargo`)** installed for building during setup (`https://rustup.rs`)
-- Your **Kick** and/or **YouTube** stream server URL and stream key
+- **Rust (`cargo`)** (`https://rustup.rs`) for `streamer/`
+- **`uv`** and **`agy` CLI** for `clipper/` (`kick-clipper`)
+- Your **Kick** (and/or **YouTube**) stream server URL and stream key
 
 ---
 
-## 1. Install
+## 1. Install Both `tuckfeed` and `kick-clipper`
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/krishujeniya/TuckFeed/main/scripts/install.sh | bash
 ```
 
+From a local clone, run `make install` (or `make check` to run all Rust and Python tests and linters).
+
 ---
 
-## 2. Configure Kick & YouTube
-
-Run the guided setup:
+## 2. Configure Streamer (`tuckfeed`)
 
 ```bash
 tuckfeed --init
-```
-
-Choose:
-- **Kick only**
-- **YouTube only**
-- **Kick + YouTube** (multistream to both at once)
-
-Your credentials are saved privately in `~/.config/tuckfeed/service.json` (`0600` permissions) and are never shown in the terminal or logs.
-
-### Using Plain `rtmp://` URLs
-TuckFeed uses encrypted `rtmps://` by default. If your ingest endpoint uses plain `rtmp://`, pass `--allow-insecure-rtmp` when starting your stream:
-
-```bash
-tuckfeed --allow-insecure-rtmp
-```
-
----
-
-## 3. Customize Your Stream Branding
-
-`tuckfeed --init` prompts for your display title, optional X/Instagram handles, custom logo PNG, and custom `.otf`/`.ttf` font (stored privately in `~/.config/tuckfeed/`).
-
-You can also override branding anytime:
-
-- **Quick CLI overrides:**
-  ```bash
-  tuckfeed --title "MY CHANNEL" --social "x:@myhandle" --social "instagram:@myhandle"
-  ```
-- **Saved profile:** Edit `~/.config/tuckfeed/brand.json` (see [assets/brand/brand.example.json](../assets/brand/brand.example.json)) and place your `logo.png` or `font.otf` / `font.ttf` in `~/.config/tuckfeed/brand/`.
-
----
-
-## 4. Check & Go Live
-
-Connect your Android phone via USB (with USB Debugging enabled), then run:
-
-```bash
 tuckfeed --check
-tuckfeed
 ```
 
-### Useful Flags
-- `tuckfeed --mic` — Include wired/ALSA microphone
-- `tuckfeed --cam` — Enable webcam overlay inside safe margins (`--cam-pos br|bl|tr|tl`)
-- `tuckfeed --fit contain|zoom|blur|stretch` — Choose how mobile video fits the frame
-- `tuckfeed --resolution 1920x1080 --fps 60` — Set stream resolution (`1280x720` or `1920x1080`) and FPS (`30` or `60`)
-- `tuckfeed --encoder auto|vaapi|nvenc|qsv|x264` — Pick a specific hardware or software encoder
-- `tuckfeed --intro-sec 4 --outro-sec 5` — Adjust intro/outro duration (`0` to disable)
+Credentials are stored privately in `~/.config/tuckfeed/service.json` (`0600` permissions). Pass `--allow-insecure-rtmp` only if using plain `rtmp://`.
+
+### Branding Overrides
+- Quick CLI: `tuckfeed --title "MY CHANNEL" --social "x:@myhandle"`
+- Saved config: `~/.config/tuckfeed/brand.json` (see [streamer/assets/brand/brand.example.json](../streamer/assets/brand/brand.example.json))
 
 ---
 
-## 5. Live Keyboard Controls
+## 3. Go Live & Auto-Clip on Kick
+
+1. **Start your Kick stream with rolling session recording:**
+   ```bash
+   tuckfeed --record-session
+   ```
+   - Press `m` anytime during stream to tag a manual highlight.
+   - Optional: `--clip-dir <DIR>` and `--segment-sec <5..120>` (default `20s`).
+2. **Start the live display + audio clipper in another terminal:**
+   ```bash
+   kick-clipper watch
+   ```
+   `kick-clipper watch` automatically detects the latest session in `~/.local/share/tuckfeed/sessions/`, ignores `[1] Coming Soon` privacy screens, judges display + audio highlights using `agy` CLI, cuts `10–180s` `.mp4` clips, sends a desktop notification, and copies each Kick title to your clipboard.
+3. **Publish queued clips on Kick.com:**
+   ```bash
+   kick-clipper next
+   ```
+   Open the printed Kick timestamp in your logged-in Kick browser, press `C`, confirm the slider, paste the clipboard title, and click **Publish**.
+
+### Optional: Kick Official API Sync (`kick-clipper auth`)
+Configure `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and `KICK_CHANNEL_SLUG` (see [clipper/.env.example](../clipper/.env.example)), then run `kick-clipper auth` to align local timestamps directly against Kick's live `stream.start_time` (`kick-clipper status <slug>`) or pass `--announce-chat` to `kick-clipper watch`.
+
+---
+
+## 4. Live Keyboard Controls (`tuckfeed`)
 - `1` — Lock **Coming Soon** privacy screen
 - `2` — Switch to **Mobile Screen**
 - `3`–`9` — Switch to an open desktop window
+- `m` — Mark highlight timestamp for `kick-clipper`
 - `r` — Refresh open window list
 - `q` — Play **Outro** and stop broadcast cleanly (`q` again skips outro)
 - `Ctrl+C` — Immediate stop

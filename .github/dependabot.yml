@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: cargo
-    directory: /
+    directory: /streamer
+    schedule:
+      interval: weekly
+  - package-ecosystem: uv
+    directory: /clipper
     schedule:
       interval: weekly

@@ -1,8 +1,10 @@
 # TuckFeed
 
-**Stream Android gameplay and desktop windows live to Kick and YouTube—with an automatic privacy curtain that hides terminals before anything sensitive appears on screen.**
+**Stream Android gameplay and desktop windows live to Kick and YouTube—with an automatic terminal privacy curtain and a real-time Kick live clipper powered by `agy` CLI.**
 
-TuckFeed is a lightweight Linux streaming tool built for creators who want smooth `1080p60` broadcasts without heavy studio software. Go live to **Kick**, **YouTube**, or **both at the same time** with one command.
+TuckFeed is organized into two focused modules:
+- **`streamer/` (`tuckfeed`):** Lightweight Rust Linux `1080p60` streamer (`scrcpy` + desktop windows over hardware VA-API/NVENC/QSV/x264 RTMPS) with terminal privacy curtain and zero-reencode session recording (`--record-session`).
+- **`clipper/` (`kick-clipper`):** Real-time Python (`uv`) live stream analyzer (`ffmpeg` display `scdet` + audio `astats`) that filters out privacy screens, evaluates live moments with **`agy` CLI** (`--print --output-format json`), cuts `10–180s` `.mp4` clips, and builds a **Kick Clip Publish Queue** (zero external AI APIs, zero cross-posting).
 
 ---
 
@@ -16,53 +18,46 @@ curl -fsSL https://raw.githubusercontent.com/krishujeniya/TuckFeed/main/scripts/
 
 ## Quick Start
 
-1. **Connect your Kick and/or YouTube stream key:**
+1. **Connect your Kick stream key:**
    ```bash
    tuckfeed --init
-   ```
-2. **Verify your device and connection:**
-   ```bash
    tuckfeed --check
    ```
-3. **Go live:**
+2. **Go live on Kick with rolling clip recording:**
    ```bash
-   tuckfeed
+   tuckfeed --record-session
    ```
+3. **Analyze & auto-clip live in a second terminal (`agy` CLI + `ffmpeg`):**
+   ```bash
+   kick-clipper watch
+   ```
+4. **Publish queued clips on Kick.com:**
+   ```bash
+   kick-clipper next
+   ```
+   Open the printed Kick timestamp in your logged-in Kick browser, press `C`, confirm the `10–180s` slider, paste the clipboard-copied title, and click **Publish**.
 
 ---
 
-## Why Streamers Use TuckFeed
+## Repository Layout
 
-- **Stream to Kick, YouTube, or Both:** Broadcast to a single platform or multistream to Kick and YouTube simultaneously from one feed.
-- **Automatic Terminal Privacy Curtain:** Whenever a terminal opens, gains focus, or covers your active window, TuckFeed instantly switches viewers to a clean **COMING SOON** screen so passwords, keys, and commands never leak on stream.
-- **Zero-Drop Scene Switching (`1`–`9`):** Switch smoothly between **Coming Soon**, **Mobile Screen**, and open **Desktop Windows** without disconnecting your broadcast.
-- **Built for Any Linux Hardware:** Runs smoothly on low-RAM laptops and automatically selects the best encoder for your system (AMD, NVIDIA, Intel, or CPU).
-- **Clean On-Screen Branding:** Frames your mobile gameplay flush at the top with a customizable bottom bar for your channel title, logo, and social handles.
-- **Auto Intro & Outro:** Plays a **STARTING STREAM** intro when you go live and a **THANKS FOR WATCHING** outro when you end the stream.
+- [`streamer/`](streamer) — Rust `tuckfeed` CLI, X11 privacy guard, FFmpeg `tee` segment recorder, and assets.
+- [`clipper/`](clipper) — Python `kick-clipper` CLI (`watch`, `process`, `next`, `auth`, `status`), Kick OAuth 2.1 PKCE client, and `agy` multimodal judge.
+- [`docs/`](docs) — [Architecture](docs/architecture.md) and [Setup & Usage Guide](docs/setup.md).
+- [`scripts/`](scripts) — Unified installer for both `tuckfeed` and `kick-clipper`.
 
 ---
 
-## Live Keyboard Controls
+## Live Keyboard Controls (`tuckfeed`)
 
 | Key | Action |
 | --- | --- |
 | `1` | Switch to **Coming Soon** privacy screen |
 | `2` | Switch to **Mobile Screen** |
 | `3`–`9` | Switch to an open **Desktop Window** |
+| `m` | Mark a manual highlight timestamp in `events.jsonl` |
 | `r` | Refresh the open window list |
 | `q` | Play **Outro** and end stream cleanly (press `q` twice to skip outro) |
 | `Ctrl+C` | Stop immediately |
 
----
-
-## Popular Stream Options
-
-```bash
-tuckfeed --mic                  # Include your microphone
-tuckfeed --cam                  # Add webcam picture-in-picture
-tuckfeed --fit zoom             # Fill 16:9 screen without bottom bar
-tuckfeed --title "MY CHANNEL"   # Set your bottom-bar display name
-tuckfeed --social "x:@handle"   # Show your social handle on screen
-```
-
-Need help with Kick/YouTube keys, custom logos, or audio/camera setup? See the [Setup & Usage Guide](docs/setup.md).
+See [Setup & Usage Guide](docs/setup.md) and [Architecture](docs/architecture.md) for full options.

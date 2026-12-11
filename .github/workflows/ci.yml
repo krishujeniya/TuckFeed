@@ -10,16 +10,42 @@ permissions:
   contents: read
 
 jobs:
-  rust:
+  streamer:
+    name: Streamer (Rust)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: streamer
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: streamer
       - name: Clippy & Unit/Integration Tests
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test
           cargo build --release
+
+  clipper:
+    name: Clipper (Python / uv)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clipper
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Lint & Tests
+        run: |
+          uv sync --locked
+          uv run ruff check .
+          uv run ruff format --check .
+          uv run pytest -v

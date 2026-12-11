@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-11
+### Added
+- Reorganized repository into `streamer/` (`tuckfeed` Rust CLI) and `clipper/` (`kick-clipper` Python `uv` CLI).
+- Added `--record-session`, `--clip-dir`, `--segment-sec`, FFmpeg `-f tee` live MPEG-TS segment recording (`segments.csv`), privacy-curtain scene logging (`events.jsonl`), and the `m` highlight-marker hotkey in `streamer/`.
+- Added real-time live-stream display (`scdet`) + audio (`astats`) highlight detection, `agy` CLI multimodal judging, lossless `10–180s` `.mp4` cutting, Kick OAuth 2.1 PKCE timestamp alignment, and interactive Kick Publish Queue in `clipper/`.
+
 ## [0.4.0] - 2026-12-06
 ### Changed
 - Rebranded project, crate, binary, launcher, and UI to **TuckFeed** (`tuckfeed`).

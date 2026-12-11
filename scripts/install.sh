@@ -8,7 +8,7 @@ SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 PROJECT_DIR=""
 if [[ -n "${SCRIPT_PATH}" && -f "${SCRIPT_PATH}" ]]; then
     CANDIDATE_DIR="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
-    if [[ -f "${CANDIDATE_DIR}/Cargo.toml" ]]; then
+    if [[ -f "${CANDIDATE_DIR}/streamer/Cargo.toml" ]]; then
         PROJECT_DIR="${CANDIDATE_DIR}"
     fi
 fi
@@ -36,17 +36,29 @@ if [[ -z "${PROJECT_DIR}" ]]; then
     fi
 fi
 
-mkdir -p "${PROJECT_DIR}/assets/generated"
-chmod 700 "${PROJECT_DIR}/bin" "${PROJECT_DIR}/scripts" "${PROJECT_DIR}/assets/generated"
-chmod 700 "${PROJECT_DIR}/bin/tuckfeed" "${PROJECT_DIR}/scripts/install.sh"
-find "${PROJECT_DIR}/src" "${PROJECT_DIR}/tests" -type f -name '*.rs' -exec chmod 600 {} +
+STREAMER_DIR="${PROJECT_DIR}/streamer"
+CLIPPER_DIR="${PROJECT_DIR}/clipper"
 
-echo "[*] Building TuckFeed release binary..."
-(cd "${PROJECT_DIR}" && cargo build --release)
+mkdir -p "${STREAMER_DIR}/assets/generated"
+chmod 700 "${STREAMER_DIR}/bin" "${PROJECT_DIR}/scripts" "${STREAMER_DIR}/assets/generated"
+chmod 700 "${STREAMER_DIR}/bin/tuckfeed" "${PROJECT_DIR}/scripts/install.sh"
+find "${STREAMER_DIR}/src" "${STREAMER_DIR}/tests" -type f -name '*.rs' -exec chmod 600 {} +
+
+echo "[*] Building TuckFeed streamer release binary..."
+(cd "${STREAMER_DIR}" && cargo build --release)
 
 mkdir -p "${HOME}/.local/bin"
-ln -sfn "${PROJECT_DIR}/bin/tuckfeed" "${HOME}/.local/bin/tuckfeed"
-echo "[ok] Installed TuckFeed CLI: ${HOME}/.local/bin/tuckfeed -> ${PROJECT_DIR}/bin/tuckfeed"
+ln -sfn "${STREAMER_DIR}/bin/tuckfeed" "${HOME}/.local/bin/tuckfeed"
+echo "[ok] Installed TuckFeed streamer CLI: ${HOME}/.local/bin/tuckfeed -> ${STREAMER_DIR}/bin/tuckfeed"
+
+if command -v uv >/dev/null 2>&1 && [[ -f "${CLIPPER_DIR}/pyproject.toml" ]]; then
+    echo "[*] Syncing Kick live clipper environment (uv)..."
+    (cd "${CLIPPER_DIR}" && uv sync --locked)
+    ln -sfn "${CLIPPER_DIR}/.venv/bin/kick-clipper" "${HOME}/.local/bin/kick-clipper"
+    echo "[ok] Installed Kick clipper CLI: ${HOME}/.local/bin/kick-clipper -> ${CLIPPER_DIR}/.venv/bin/kick-clipper"
+else
+    echo "[warn] 'uv' not found; skipped clipper setup. Install uv to enable kick-clipper."
+fi
 
 case ":${PATH}:" in
     *":${HOME}/.local/bin:"*) ;;
@@ -56,8 +68,8 @@ case ":${PATH}:" in
         ;;
 esac
 
-if [[ ! -f "${HOME}/.config/tuckfeed/service.json" && ! -f "${PROJECT_DIR}/config/local/service.json" ]]; then
+if [[ ! -f "${HOME}/.config/tuckfeed/service.json" && ! -f "${STREAMER_DIR}/config/local/service.json" ]]; then
     echo "[next] Run 'tuckfeed --init' to configure Kick / YouTube, then 'tuckfeed --check'."
 else
-    echo "[next] Run 'tuckfeed --check' to verify your setup, then 'tuckfeed' to stream."
+    echo "[next] Run 'tuckfeed --record-session' to stream and 'kick-clipper watch' to auto-clip."
 fi
