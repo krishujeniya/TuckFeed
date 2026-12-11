@@ -170,14 +170,17 @@ pub fn evaluate_scene_policy(input: &ScenePolicyInput<'_>) -> (u8, &'static str,
         return (SCENE_COMING_SOON, "Coming Soon selected", false);
     }
 
-    if let Some(snap) = input.snapshot
-        && (input.terminal_trigger_latched || snap.active_is_terminal || snap.terminal_above_active) {
-            return (SCENE_COMING_SOON, "Auto: Terminal open or active", false);
-        }
-
     if input.wanted_slot == 2 {
-        if (input.mode == "pipe" || input.mode == "v4l2") && (!input.hide_on_switch || input.no_preview) {
-            return (SCENE_LIVE, "Mobile Screen live", true);
+        let isolated_mobile = input.mode == "pipe" || input.mode == "v4l2";
+        // Isolated scrcpy pipe / v4l2 feeds only Mobile Screen without X11 desktop pixels.
+        // Keep Mobile Screen pinned by default even if laptop windows or terminals open/focus above it.
+        if isolated_mobile && (!input.hide_on_switch || input.no_preview) {
+            return (SCENE_LIVE, "Mobile Screen live (pinned)", true);
+        }
+        if let Some(snap) = input.snapshot
+            && (input.terminal_trigger_latched || snap.active_is_terminal || snap.terminal_above_active)
+        {
+            return (SCENE_COMING_SOON, "Auto: Terminal open or active", false);
         }
         let Some(snap) = input.snapshot else {
             return (SCENE_COMING_SOON, "Waiting for display state", false);
@@ -187,7 +190,7 @@ pub fn evaluate_scene_policy(input: &ScenePolicyInput<'_>) -> (u8, &'static str,
             input.expected_scrcpy_title,
             input.scrcpy_pid,
             input.mode == "screen",
-            input.mode == "pipe" || input.mode == "v4l2",
+            isolated_mobile,
         );
         return (if ok { SCENE_LIVE } else { SCENE_COMING_SOON }, reason, ok);
     }
@@ -551,7 +554,27 @@ mod tests {
         let mut noprev = mk(2, None, Some(&base), true);
         noprev.hide_on_switch = false;
         noprev.no_preview = true;
-        assert_eq!(evaluate_scene_policy(&noprev).0, SCENE_COMING_SOON);
+        assert_eq!(evaluate_scene_policy(&noprev).0, SCENE_LIVE);
+
+        // Option B default (hide_on_switch = false): Mobile pipe stays live even when Terminal is
+        // active or above scrcpy preview; desktop windows [3-9] still hide if covered by Terminal.
+        let mut term_above_mobile = base.clone();
+        term_above_mobile.active_is_terminal = true;
+        term_above_mobile.terminal_above_active = true;
+        let mut pinned_mobile = mk(2, None, Some(&term_above_mobile), true);
+        pinned_mobile.hide_on_switch = false;
+        assert_eq!(evaluate_scene_policy(&pinned_mobile).0, SCENE_LIVE);
+
+        let mut pinned_screen_mode = mk(2, None, Some(&term_above_mobile), false);
+        pinned_screen_mode.mode = "screen";
+        pinned_screen_mode.hide_on_switch = false;
+        assert_eq!(evaluate_scene_policy(&pinned_screen_mode).0, SCENE_COMING_SOON);
+
+        // Desktop window [3] stays live when another non-covering window or Terminal is active elsewhere.
+        let mut win_unpinned_focus = mk(3, Some(77), Some(&term_above_mobile), true);
+        win_unpinned_focus.hide_on_switch = false;
+        assert_eq!(evaluate_scene_policy(&win_unpinned_focus).0, SCENE_WINDOW);
+
         assert_eq!(evaluate_scene_policy(&mk(3, Some(77), Some(&base), false)).0, SCENE_WINDOW);
         let mut covered = base.clone();
         covered.selected_covered_by_terminal = true;
@@ -562,7 +585,7 @@ mod tests {
             expected_scrcpy_title: "tuckfeed-scrcpy-1234",
             scrcpy_pid: Some(5000),
             mode: "pipe",
-            hide_on_switch: true,
+            hide_on_switch: false,
             no_preview: false,
             terminal_trigger_latched: false,
         };

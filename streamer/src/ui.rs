@@ -1027,6 +1027,8 @@ pub struct CliArgs {
     #[arg(long)]
     keep_live: bool,
     #[arg(long)]
+    hide_on_switch: bool,
+    #[arg(long)]
     no_privacy_shield: bool,
     #[arg(long)]
     coming_soon: Option<PathBuf>,
@@ -1324,7 +1326,7 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         brand_socials: args.social,
         skip_countdown: args.yes,
         privacy_shield: !args.no_privacy_shield && !args.no_scrcpy,
-        hide_on_switch: !args.keep_live,
+        hide_on_switch: args.hide_on_switch && !args.keep_live,
         coming_soon_path: args.coming_soon.unwrap_or_else(|| gen_dir.join("coming_soon.png")),
         keep_audio_on_brb: args.keep_audio_on_brb,
         window_title: format!("tuckfeed-scrcpy-{}", std::process::id()),
@@ -1594,5 +1596,123 @@ mod tests {
         assert!(ev_text.contains("\"type\":\"stream_stop\""));
         let _ = fs::remove_dir_all(&sess_td);
         let _ = CString::new("ok");
+    }
+
+    #[test]
+    fn pinned_mobile_ignores_terminal_and_switches_via_terminal_keys() {
+        let ctrl = MockCtrl {
+            calls: Mutex::new(Vec::new()),
+            fail_first: AtomicBool::new(false),
+        };
+        let insp = MockInspector {
+            mode: Mutex::new(0),
+        };
+        let (tx, rx) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let skip = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let errs = Mutex::new(Vec::new());
+
+        let opts = StreamOptions {
+            config_path: PathBuf::from("/tmp/s.json"),
+            mode: "pipe".into(),
+            resolution: "1920x1080".into(),
+            fps: 60,
+            bitrate_kbps: 5000,
+            enable_mic: false,
+            enable_cam: false,
+            cam_device: PathBuf::from("/dev/video0"),
+            cam_pos: "br".into(),
+            v4l2_device: None,
+            vaapi_device: PathBuf::from("/dev/dri/renderD128"),
+            ca_file: PathBuf::from(DEFAULT_CA_FILE),
+            display: ":0.0".into(),
+            fullscreen: true,
+            no_scrcpy: false,
+            no_preview: false,
+            adb_serial: None,
+            audio_monitor: None,
+            audio_mic: None,
+            allow_hosts: vec![],
+            allow_insecure_rtmp: false,
+            encoder: "auto".into(),
+            brand_title: None,
+            brand_socials: vec![],
+            skip_countdown: true,
+            privacy_shield: true,
+            hide_on_switch: false, // Option B default: * pinned
+            coming_soon_path: PathBuf::from("/tmp/cs.png"),
+            keep_audio_on_brb: false,
+            window_title: "tuckfeed-scrcpy-1".into(),
+            fit_mode: "contain".into(),
+            use_banners: true,
+            ad_dir: PathBuf::from("/tmp"),
+            banner_bot_path: PathBuf::from("/tmp/bb.png"),
+            intro_path: PathBuf::from("/tmp/in.png"),
+            outro_path: PathBuf::from("/tmp/out.png"),
+            intro_sec: 0.1,
+            outro_sec: 0.1,
+            record_session: false,
+            clip_dir: None,
+            segment_sec: 20,
+        };
+
+        thread::scope(|s| {
+            let q_c = Arc::clone(&quit);
+            let m_insp = &insp;
+            let opts_r = &opts;
+            let ctrl_r = &ctrl;
+            let st_r = &stopping;
+            let sk_r = &skip;
+            let err_r = &errs;
+            s.spawn(move || {
+                run_privacy_guard_loop(GuardLoopContext {
+                    opts: opts_r,
+                    scrcpy_pid: Some(500),
+                    scrcpy_exited: &exited,
+                    ctrl: ctrl_r,
+                    inspector: m_insp,
+                    feeder: None,
+                    key_rx: &rx,
+                    stopping: st_r,
+                    quit_requested: &q_c,
+                    skip_outro: sk_r,
+                    status_errors: err_r,
+                    session_logger: None,
+                    on_outro_done: &|| {},
+                });
+            });
+            thread::sleep(Duration::from_millis(240)); // Intro -> * [2] Mobile LIVE
+            *insp.mode.lock().unwrap() = 1; // Open Terminal above scrcpy -> Mobile stays LIVE!
+            thread::sleep(Duration::from_millis(120));
+            *insp.mode.lock().unwrap() = 0;
+            let _ = tx.send('3'); // Select Web Browser [3]
+            thread::sleep(Duration::from_millis(120));
+            *insp.mode.lock().unwrap() = 1; // Terminal covers [3] -> Coming Soon guards desktop window
+            thread::sleep(Duration::from_millis(120));
+            *insp.mode.lock().unwrap() = 0; // Terminal moves away -> [3] resumes
+            thread::sleep(Duration::from_millis(120));
+            let _ = tx.send('1'); // Explicit Coming Soon via terminal
+            thread::sleep(Duration::from_millis(100));
+            let _ = tx.send('2'); // Back to Mobile Screen via terminal
+            thread::sleep(Duration::from_millis(100));
+            quit.store(true, Ordering::Release);
+        });
+
+        let seq: Vec<u8> = ctrl.calls.lock().unwrap().iter().map(|c| c.0).collect();
+        assert_eq!(
+            seq,
+            vec![
+                SCENE_INTRO,
+                SCENE_LIVE,
+                SCENE_WINDOW,
+                SCENE_COMING_SOON,
+                SCENE_WINDOW,
+                SCENE_COMING_SOON,
+                SCENE_LIVE,
+                SCENE_OUTRO
+            ]
+        );
     }
 }

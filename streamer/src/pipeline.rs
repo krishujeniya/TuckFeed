@@ -973,7 +973,11 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
 
     println!("[ok] Encoder: {encoder}");
     println!("[ok] Camera: {}", if opts.enable_cam { "ON" } else { "OFF" });
-    println!("[ok] Terminal privacy guard: ON (auto Coming Soon when any terminal opens/focuses)");
+    if opts.hide_on_switch {
+        println!("[ok] Privacy guard: STRICT (auto Coming Soon on window/terminal switch)");
+    } else {
+        println!("[ok] Scene control: * pinned (Mobile pipe stays live; windows [3-9] hide if covered by terminal)");
+    }
     Ok(PreflightResult {
         monitor,
         mic,

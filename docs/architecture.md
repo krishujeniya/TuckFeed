@@ -15,9 +15,10 @@ TuckFeed splits live broadcasting and real-time Kick clipping into two decoupled
 | `3` | `[outro]` | Auto `THANKS FOR WATCHING` slate on `q` (`--outro-sec`, default `5s`) |
 | `4` | `[win]` | Persistent `1280x720 yuv420p` `win.yuv` FIFO fed by `WindowPipeFeeder` |
 
-### Zero-Disconnect Switching & Strict Privacy Curtain
+### Zero-Disconnect Switching & `*`-Pinned Scene Control
 - Selecting **`[1] Coming Soon`** or **`[2] Mobile Screen`** runs zero `x11grab` captures; `WindowPipeFeeder` emits a `2 fps` pre-allocated black frame at `<0.1%` CPU.
-- Whenever any terminal window opens, gains focus, or covers the active window, `evaluate_scene_policy` switches immediately to **`[1] Coming Soon`** and logs the transition to `events.jsonl`.
+- **Mobile Screen (`* [2]`):** In default `--mode pipe` / `v4l2`, Mobile Screen reads strictly from the isolated `scrcpy` MKV pipe (never `x11grab`) and stays pinned live even when you switch to File Explorer or open a Terminal over the preview window—so laptop windows/terminals never go to the stream and Coming Soon is not triggered automatically.
+- **Desktop Windows (`* [3]`–`[9]`):** Streams only the selected laptop window via `x11grab -window_id`. Switching focus elsewhere keeps that window pinned; if a terminal window physically covers that selected window on X11, `evaluate_scene_policy` temporarily shows **`[1] Coming Soon`** so terminal text never leaks (pass `--hide-on-switch` for legacy strict hiding on `[2]` as well).
 
 ## 2. Live Clipper Pipeline (`clipper/`)
 

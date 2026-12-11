@@ -59,8 +59,10 @@ Configure `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and `KICK_CHANNEL_SLUG` (see [
 ---
 
 ## 4. Live Keyboard Controls (`tuckfeed`)
+By default, only the **`*`-selected** screen is streamed (`* [2] Mobile Screen` after Intro). Switching laptop windows (File Explorer, Terminal, etc.) keeps `* [2] Mobile Screen` live without showing laptop windows or triggering Coming Soon; desktop windows `[3]`–`[9]` still auto-hide if covered by a terminal (pass `--hide-on-switch` if you also want `[2]` to auto-hide on window switch).
+
 - `1` — Lock **Coming Soon** privacy screen
-- `2` — Switch to **Mobile Screen**
+- `2` — Switch to **Mobile Screen** (isolated `scrcpy` feed)
 - `3`–`9` — Switch to an open desktop window
 - `m` — Mark highlight timestamp for `kick-clipper`
 - `r` — Refresh open window list
