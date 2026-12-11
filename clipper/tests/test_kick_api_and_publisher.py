@@ -159,3 +159,47 @@ def test_cut_final_mp4_and_publish_queue_lifecycle(tmp_path) -> None:
 
     with pytest.raises(NotImplementedError, match="KickDevDocs#71"):
         KickApiClipPublisher().publish_cue(cue)
+
+
+def test_cut_final_mp4_spans_multi_segment_boundary_verified_with_ffprobe(
+    tmp_path: Path,
+) -> None:
+    seg0 = _build_local_ts(tmp_path / "seg_00000.ts", duration_sec=10)
+    seg1 = _build_local_ts(tmp_path / "seg_00001.ts", duration_sec=10)
+    recs = [
+        SegmentRecord(filename="seg_00000.ts", path=seg0, start_sec=0.0, end_sec=10.0),
+        SegmentRecord(filename="seg_00001.ts", path=seg1, start_sec=10.0, end_sec=20.0),
+    ]
+
+    out_mp4 = cut_final_mp4(
+        recs,
+        start_sec=5.0,
+        end_sec=17.0,
+        out_path=tmp_path / "out" / "cross_seg.mp4",
+        workdir=tmp_path / "work",
+    )
+    assert out_mp4.is_file()
+
+    probe = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type",
+            "-of",
+            "json",
+            str(out_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    import json
+
+    info = json.loads(probe.stdout)
+    codec_types = {st["codec_type"] for st in info["streams"]}
+    dur = float(info["format"]["duration"])
+    assert codec_types == {"video", "audio"}
+    assert 10.5 <= dur <= 13.5

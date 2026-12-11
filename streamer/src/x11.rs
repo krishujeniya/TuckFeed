@@ -591,4 +591,86 @@ mod tests {
         };
         assert_eq!(evaluate_scene_policy(&covered_in).0, SCENE_COMING_SOON);
     }
+
+    #[test]
+    fn four_window_option_b_covers_v4l2_unfocused_minimized_and_hide_on_switch() {
+        let file_explorer_active = X11WindowSnapshot {
+            active_window: 202,
+            active_title: "Files".into(),
+            active_pid: Some(9001),
+            active_viewable: true,
+            active_width: 1280,
+            active_height: 720,
+            screen_width: 1920,
+            screen_height: 1080,
+            selected_viewable: true,
+            ..Default::default()
+        };
+        // 1) * [2] Mobile Screen in pipe & v4l2 stays pinned even when File Explorer or Terminal focuses.
+        for mode in ["pipe", "v4l2"] {
+            let mut no_win = file_explorer_active.clone();
+            no_win.active_window = 0;
+            let p1 = evaluate_scene_policy(&ScenePolicyInput {
+                wanted_slot: 2,
+                selected_window_id: None,
+                snapshot: Some(&no_win),
+                expected_scrcpy_title: "tuckfeed-scrcpy-1",
+                scrcpy_pid: Some(500),
+                mode,
+                hide_on_switch: false,
+                no_preview: false,
+                terminal_trigger_latched: true,
+            });
+            assert_eq!(p1.0, SCENE_LIVE);
+            assert!(p1.2);
+        }
+
+        // 2) Legacy --hide-on-switch hides [2] Mobile Screen when File Explorer is active.
+        let strict_switch = evaluate_scene_policy(&ScenePolicyInput {
+            wanted_slot: 2,
+            selected_window_id: None,
+            snapshot: Some(&file_explorer_active),
+            expected_scrcpy_title: "tuckfeed-scrcpy-1",
+            scrcpy_pid: Some(500),
+            mode: "pipe",
+            hide_on_switch: true,
+            no_preview: false,
+            terminal_trigger_latched: false,
+        });
+        assert_eq!(strict_switch.0, SCENE_COMING_SOON);
+
+        // 3) * [3] File Explorer minimized/closed -> Coming Soon; missing window id -> Coming Soon.
+        let mut minimized = file_explorer_active;
+        minimized.selected_viewable = false;
+        assert_eq!(
+            evaluate_scene_policy(&ScenePolicyInput {
+                wanted_slot: 3,
+                selected_window_id: Some(77),
+                snapshot: Some(&minimized),
+                expected_scrcpy_title: "tuckfeed-scrcpy-1",
+                scrcpy_pid: Some(500),
+                mode: "pipe",
+                hide_on_switch: false,
+                no_preview: false,
+                terminal_trigger_latched: false,
+            })
+            .0,
+            SCENE_COMING_SOON
+        );
+        assert_eq!(
+            evaluate_scene_policy(&ScenePolicyInput {
+                wanted_slot: 3,
+                selected_window_id: None,
+                snapshot: Some(&minimized),
+                expected_scrcpy_title: "tuckfeed-scrcpy-1",
+                scrcpy_pid: Some(500),
+                mode: "pipe",
+                hide_on_switch: false,
+                no_preview: false,
+                terminal_trigger_latched: false,
+            })
+            .0,
+            SCENE_COMING_SOON
+        );
+    }
 }

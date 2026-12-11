@@ -1715,4 +1715,144 @@ mod tests {
             ]
         );
     }
+
+    struct EmptyWindowInspector;
+    impl WindowInspector for EmptyWindowInspector {
+        fn list_selectable_windows(&self, _excl: &str) -> Vec<SelectableWindow> {
+            Vec::new()
+        }
+        fn snapshot(&self, _sel: Option<u32>) -> X11WindowSnapshot {
+            X11WindowSnapshot {
+                active_is_terminal: true,
+                terminal_windows: vec![99],
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn guard_loop_handles_scrcpy_exit_invalid_slot_and_session_permissions() {
+        let ctrl = MockCtrl {
+            calls: Mutex::new(Vec::new()),
+            fail_first: AtomicBool::new(false),
+        };
+        let insp = EmptyWindowInspector;
+        let (tx, rx) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let skip = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let errs = Mutex::new(Vec::new());
+
+        let sess_td = std::env::temp_dir().join(format!(
+            "tuckfeed_perm_sess_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let opts = StreamOptions {
+            config_path: PathBuf::from("/tmp/s.json"),
+            mode: "pipe".into(),
+            resolution: "1920x1080".into(),
+            fps: 60,
+            bitrate_kbps: 5000,
+            enable_mic: false,
+            enable_cam: false,
+            cam_device: PathBuf::from("/dev/video0"),
+            cam_pos: "br".into(),
+            v4l2_device: None,
+            vaapi_device: PathBuf::from("/dev/dri/renderD128"),
+            ca_file: PathBuf::from(DEFAULT_CA_FILE),
+            display: ":0.0".into(),
+            fullscreen: true,
+            no_scrcpy: false,
+            no_preview: false,
+            adb_serial: None,
+            audio_monitor: None,
+            audio_mic: None,
+            allow_hosts: vec![],
+            allow_insecure_rtmp: false,
+            encoder: "auto".into(),
+            brand_title: None,
+            brand_socials: vec![],
+            skip_countdown: true,
+            privacy_shield: true,
+            hide_on_switch: false,
+            coming_soon_path: PathBuf::from("/tmp/cs.png"),
+            keep_audio_on_brb: false,
+            window_title: "tuckfeed-scrcpy-1".into(),
+            fit_mode: "contain".into(),
+            use_banners: true,
+            ad_dir: PathBuf::from("/tmp"),
+            banner_bot_path: PathBuf::from("/tmp/bb.png"),
+            intro_path: PathBuf::from("/tmp/in.png"),
+            outro_path: PathBuf::from("/tmp/out.png"),
+            intro_sec: 0.0,
+            outro_sec: 1.0,
+            record_session: true,
+            clip_dir: Some(sess_td.clone()),
+            segment_sec: 20,
+        };
+        let target = StreamTarget {
+            name: "Kick".into(),
+            scheme: "rtmps".into(),
+            host: "live.kick.com".into(),
+            port: 443,
+            app_path: "/app".into(),
+            stream_key: "sk_secret_should_never_leak".into(),
+        };
+        let logger = SessionLogger::create(&sess_td, &opts, &[target]).unwrap();
+
+        thread::scope(|s| {
+            let q_c = Arc::clone(&quit);
+            let m_insp = &insp;
+            let opts_r = &opts;
+            let ctrl_r = &ctrl;
+            let st_r = &stopping;
+            let sk_r = &skip;
+            let err_r = &errs;
+            let ex_r = &exited;
+            let lg_r = &logger;
+            s.spawn(move || {
+                run_privacy_guard_loop(GuardLoopContext {
+                    opts: opts_r,
+                    scrcpy_pid: Some(500),
+                    scrcpy_exited: ex_r,
+                    ctrl: ctrl_r,
+                    inspector: m_insp,
+                    feeder: None,
+                    key_rx: &rx,
+                    stopping: st_r,
+                    quit_requested: &q_c,
+                    skip_outro: sk_r,
+                    status_errors: err_r,
+                    session_logger: Some(lg_r),
+                    on_outro_done: &|| {},
+                });
+            });
+            thread::sleep(Duration::from_millis(80));
+            let _ = tx.send('3'); // No windows available -> stays LIVE
+            thread::sleep(Duration::from_millis(80));
+            exited.store(true, Ordering::Release); // Mobile disconnects -> Coming Soon
+            thread::sleep(Duration::from_millis(120));
+            quit.store(true, Ordering::Release);
+            skip.store(true, Ordering::Release); // Second 'q' skips 1.0s outro immediately
+        });
+        logger.log_stop();
+
+        let seq: Vec<u8> = ctrl.calls.lock().unwrap().iter().map(|c| c.0).collect();
+        assert_eq!(seq, vec![SCENE_LIVE, SCENE_COMING_SOON]);
+
+        let meta_txt = fs::read_to_string(logger.dir().join("session.json")).unwrap();
+        assert!(!meta_txt.contains("sk_secret_should_never_leak"));
+        assert!(meta_txt.contains("\"Kick\""));
+        assert_eq!(fs::metadata(logger.dir()).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::metadata(logger.dir().join("session.json")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(logger.dir().join("events.jsonl")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&sess_td);
+    }
 }

@@ -152,3 +152,66 @@ fn integration_full_command_generation_and_privacy_isolation() {
 
     let _ = fs::remove_dir_all(&td);
 }
+
+#[test]
+fn real_ffmpeg_tee_produces_live_segments_and_csv() {
+    let ff = tuckfeed::config::resolve_ffmpeg_bin();
+    if !ff.exists() {
+        return;
+    }
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let td = std::env::temp_dir().join(format!("tuckfeed_ff_tee_{nanos}"));
+    let sess = tuckfeed::config::prepare_session_dir(&td, UNIX_EPOCH, 99).unwrap();
+    let flv_out = td.join("kick_sim.flv");
+    let csv_out = sess.join("segments.csv");
+    let seg_pat = sess.join("seg_%05d.ts");
+
+    let tee_spec = format!(
+        "[f=flv:onfail=ignore]{}|[f=segment:segment_time=2:segment_format=mpegts:segment_list={}:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]{}",
+        flv_out.display(),
+        csv_out.display(),
+        seg_pat.display(),
+    );
+
+    let status = std::process::Command::new(&ff)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=30:duration=4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            "-c:a",
+            "aac",
+            "-flags",
+            "+global_header",
+            "-f",
+            "tee",
+            &tee_spec,
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let csv = fs::read_to_string(&csv_out).unwrap();
+    let rows: Vec<&str> = csv.lines().collect();
+    assert!(rows.len() >= 2, "expected >=2 segments, got {csv}");
+    assert!(sess.join("seg_00000.ts").is_file());
+    assert!(sess.join("seg_00001.ts").is_file());
+    let _ = fs::remove_dir_all(&td);
+}

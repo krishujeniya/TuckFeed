@@ -141,3 +141,44 @@ def test_judge_candidate_with_agy_invokes_cli_with_print_flag(
     assert "gemini-4-hydrogen-medium" in recorded_cmd
     assert any(arg.startswith("--print=") for arg in recorded_cmd)
     assert "--effort" not in recorded_cmd
+
+
+def test_agy_judge_negative_paths_and_response_string_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inner = json.dumps(
+        {
+            "keep": True,
+            "start_offset_sec": 2.0,
+            "end_offset_sec": 18.0,
+            "kick_title": "Fallback Parse",
+            "hook_reason": "Parsed from response string",
+            "confidence": 0.85,
+        }
+    )
+    fallback_env = json.dumps({"status": "SUCCESS", "response": inner})
+    assert parse_agy_output(fallback_env).kick_title == "Fallback Parse"
+
+    with pytest.raises(ValueError, match="empty"):
+        parse_agy_output("   ")
+
+    # Window shorter than 10s Kick minimum cannot produce a clip.
+    short_win = _sample_window(10.0, 18.0)
+    assert (
+        clamp_clip_bounds(parse_agy_output(fallback_env), short_win, last_approved_end_sec=None)
+        is None
+    )
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 2, stdout="", stderr="bad flag"),
+    )
+    with pytest.raises(RuntimeError, match="exit 2"):
+        judge_candidate_with_agy(
+            window=_sample_window(),
+            contact_sheet=tmp_path / "s.jpg",
+            preview_mp4=tmp_path / "p.mp4",
+            workdir=tmp_path,
+        )
