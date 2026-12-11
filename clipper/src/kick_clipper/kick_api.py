@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.server
 import json
 import os
 import secrets
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
 
@@ -92,6 +94,85 @@ def align_vod_offset(
         return max(0.0, tuckfeed_offset_sec)
     delta = (tf_dt - kick_dt).total_seconds()
     return max(0.0, tuckfeed_offset_sec + delta)
+
+
+def capture_localhost_callback(
+    redirect_uri: str,
+    timeout_sec: float = 180.0,
+) -> str | None:
+    """Listen briefly on localhost:<port> to capture Kick's OAuth redirect automatically."""
+    parsed = urlparse(redirect_uri)
+    if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1"}:
+        return None
+    port = parsed.port or 80
+    expected_path = parsed.path or "/"
+    captured: dict[str, str] = {}
+    done = threading.Event()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            req = urlparse(self.path)
+            if req.path != expected_path:
+                self.send_response(404)
+                self.end_headers()
+                return
+            captured["query"] = req.query
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(
+                b"<html><body><h2>Kick authorization received.</h2>"
+                b"<p>You can close this tab and return to kick-clipper.</p></body></html>"
+            )
+            done.set()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    try:
+        server = http.server.HTTPServer(("127.0.0.1", port), _Handler)
+    except OSError:
+        return None
+
+    server.timeout = 0.5
+    thread = threading.Thread(
+        target=_serve_until_done, args=(server, done, timeout_sec), daemon=True
+    )
+    thread.start()
+    done.wait(timeout=timeout_sec)
+    server.server_close()
+    query = captured.get("query")
+    if not query:
+        return None
+    return f"{redirect_uri}?{query}"
+
+
+def _serve_until_done(
+    server: http.server.HTTPServer,
+    done: threading.Event,
+    timeout_sec: float,
+) -> None:
+    deadline = threading.Event()
+
+    def _stopper() -> None:
+        done.wait(timeout=timeout_sec)
+        deadline.set()
+
+    threading.Thread(target=_stopper, daemon=True).start()
+    while not done.is_set() and not deadline.is_set():
+        server.handle_request()
+
+
+def extract_oauth_code(callback_url_or_query: str, expected_state: str) -> str:
+    parsed = urlparse(callback_url_or_query)
+    raw_query = parsed.query if parsed.scheme else callback_url_or_query.lstrip("?")
+    params = parse_qs(raw_query)
+    if params.get("state", [""])[0] != expected_state:
+        raise ValueError("OAuth state mismatch")
+    code = params.get("code", [""])[0]
+    if not code:
+        raise ValueError("Missing authorization code in callback URL")
+    return code
 
 
 class KickApiClient:

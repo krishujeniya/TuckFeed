@@ -5,9 +5,9 @@ from __future__ import annotations
 import os
 import secrets
 import time
+import webbrowser
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import parse_qs, urlparse
 
 import typer
 from rich.console import Console
@@ -23,6 +23,8 @@ from kick_clipper.kick_api import (
     KickApiClient,
     align_vod_offset,
     build_authorize_url,
+    capture_localhost_callback,
+    extract_oauth_code,
     generate_pkce_pair,
     load_tokens,
     save_tokens,
@@ -321,13 +323,26 @@ def publish_next(
 
 @app.command()
 def auth(
-    client_id: Annotated[str, typer.Option(envvar="KICK_CLIENT_ID", help="Kick App Client ID.")],
+    client_id: Annotated[
+        str,
+        typer.Option(envvar="KICK_CLIENT_ID", prompt="Kick App Client ID", help="Kick Client ID."),
+    ],
     client_secret: Annotated[
-        str, typer.Option(envvar="KICK_CLIENT_SECRET", help="Kick App Client Secret.")
+        str,
+        typer.Option(
+            envvar="KICK_CLIENT_SECRET",
+            prompt="Kick App Client Secret",
+            hide_input=True,
+            help="Kick App Client Secret.",
+        ),
     ],
     redirect_uri: Annotated[
         str, typer.Option(envvar="KICK_REDIRECT_URI")
     ] = "http://localhost:8765/callback",
+    manual: Annotated[
+        bool,
+        typer.Option(help="Paste redirected callback URL manually instead of listening locally."),
+    ] = False,
 ) -> None:
     """Authenticate with Kick Official Public API (OAuth 2.1 PKCE)."""
     verifier, challenge = generate_pkce_pair()
@@ -335,13 +350,19 @@ def auth(
     url = build_authorize_url(client_id, redirect_uri, state, challenge)
     console.print("Open this Kick OAuth URL in your browser and approve access:\n")
     console.print(url)
-    callback_url = typer.prompt("\nPaste the full redirected callback URL")
-    parsed = parse_qs(urlparse(callback_url).query)
-    if parsed.get("state", [""])[0] != state:
-        raise typer.BadParameter("OAuth state mismatch")
-    code = parsed.get("code", [""])[0]
-    if not code:
-        raise typer.BadParameter("Missing authorization code in callback URL")
+    webbrowser.open(url)
+
+    callback_url: str | None = None
+    if not manual:
+        console.print(f"\n[cyan][*] Waiting for callback on {redirect_uri} ...[/cyan]")
+        callback_url = capture_localhost_callback(redirect_uri)
+    if callback_url is None:
+        callback_url = typer.prompt("\nPaste the full redirected callback URL")
+
+    try:
+        code = extract_oauth_code(callback_url, state)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
     with KickApiClient() as api:
         tokens = api.exchange_code(client_id, client_secret, redirect_uri, code, verifier)

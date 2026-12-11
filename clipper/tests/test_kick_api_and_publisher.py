@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import threading
+import urllib.request
 from pathlib import Path
 
 import httpx
@@ -16,6 +18,8 @@ from kick_clipper.kick_api import (
     KickApiClient,
     align_vod_offset,
     build_authorize_url,
+    capture_localhost_callback,
+    extract_oauth_code,
     generate_pkce_pair,
 )
 from kick_clipper.models import CueStatus, KickClipCue, SegmentRecord
@@ -203,3 +207,37 @@ def test_cut_final_mp4_spans_multi_segment_boundary_verified_with_ffprobe(
     dur = float(info["format"]["duration"])
     assert codec_types == {"video", "audio"}
     assert 10.5 <= dur <= 13.5
+
+
+def test_capture_localhost_callback_receives_code_and_validates_state() -> None:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    redirect_uri = f"http://localhost:{port}/callback"
+    expected_state = "state_xyz_123"
+
+    def _hit_callback() -> None:
+        import time
+
+        for _ in range(20):
+            try:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/callback?code=auth_code_99&state={expected_state}",
+                    timeout=2,
+                ).read()
+                return
+            except OSError:
+                time.sleep(0.05)
+
+    t = threading.Thread(target=_hit_callback, daemon=True)
+    t.start()
+    captured = capture_localhost_callback(redirect_uri, timeout_sec=5.0)
+    t.join(timeout=2.0)
+
+    assert captured is not None
+    assert extract_oauth_code(captured, expected_state) == "auth_code_99"
+    with pytest.raises(ValueError, match="state mismatch"):
+        extract_oauth_code(captured, "wrong_state")

@@ -204,9 +204,10 @@ def test_cli_status_requires_auth_and_auth_rejects_bad_state(
     assert res.exit_code == 1
     assert "Not authenticated" in res.output
 
+    monkeypatch.setattr("kick_clipper.cli.webbrowser.open", lambda *_a: False)
     bad_auth = runner.invoke(
         app,
-        ["auth", "--client-id", "cid", "--client-secret", "sec"],
+        ["auth", "--client-id", "cid", "--client-secret", "sec", "--manual"],
         input="http://localhost:8765/callback?code=abc&state=wrong_state\n",
     )
     assert bad_auth.exit_code != 0
