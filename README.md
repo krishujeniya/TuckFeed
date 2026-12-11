@@ -23,15 +23,12 @@ curl -fsSL https://raw.githubusercontent.com/krishujeniya/TuckFeed/main/scripts/
    tuckfeed --init
    tuckfeed --check
    ```
-2. **Go live on Kick with rolling clip recording:**
+2. **Go live on Kick with zero-touch `agy` auto-clipping (single command):**
    ```bash
-   tuckfeed --record-session
+   tuckfeed --auto-clip
    ```
-3. **Analyze & auto-clip live in a second terminal (`agy` CLI + `ffmpeg`):**
-   ```bash
-   kick-clipper watch
-   ```
-4. **Publish queued clips on Kick.com:**
+   `tuckfeed --auto-clip` automatically records 20s segments and runs `kick-clipper watch` in the background using `agy` CLI—no `m` keypress or second terminal required.
+3. **Publish queued clips on Kick.com** *(required until Kick ships [KickDevDocs#71](https://github.com/KickEngineering/KickDevDocs/issues/71))*:
    ```bash
    kick-clipper next
    ```

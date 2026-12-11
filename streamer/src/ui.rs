@@ -4,7 +4,7 @@ use crate::config::{
     SCENE_OUTRO, SCENE_WINDOW, SelectableWindow, StreamOptions, StreamTarget, TuckError,
     config_dir, default_ad_dir, default_clip_sessions_dir, display_regex,
     format_utc_iso_and_stamp, generated_assets_dir, load_stream_targets, prepare_session_dir,
-    redact_secrets, resolve_default_config_path, scene_label,
+    redact_secrets, resolve_default_config_path, resolve_kick_clipper_bin, scene_label,
 };
 use crate::feeder::WindowPipeFeeder;
 use crate::pipeline::{
@@ -779,6 +779,43 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         .spawn()
         .map_err(|e| TuckError::Validation(format!("Failed to start ffmpeg: {e}")))?;
 
+    let mut auto_clip_child: Option<Child> = None;
+    if opts.auto_clip
+        && let Some(lg) = &session_logger
+    {
+        if let Some(clip_bin) = resolve_kick_clipper_bin() {
+            let log_path = lg.dir().join("clipper.log");
+            let log_file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", log_path.display())))?;
+            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+            let err_file = log_file
+                .try_clone()
+                .map_err(|e| TuckError::Runtime(format!("Failed cloning log fd: {e}")))?;
+            let mut clip_cmd = Command::new(&clip_bin);
+            clip_cmd
+                .args(["watch", "--session-dir"])
+                .arg(lg.dir())
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(err_file));
+            unsafe {
+                apply_pdeathsig_pre_exec(&mut clip_cmd);
+            }
+            match clip_cmd.spawn() {
+                Ok(child) => {
+                    println!("[ok] Auto-clipper active via agy CLI (log: {})", log_path.display());
+                    auto_clip_child = Some(child);
+                }
+                Err(e) => eprintln!("[warn] Failed starting kick-clipper watch: {e}"),
+            }
+        } else {
+            eprintln!("[warn] --auto-clip requested, but 'kick-clipper' binary was not found in PATH.");
+        }
+    }
+
     let ff_pid = ff_child.id() as libc::pid_t;
     let ff_stderr = ff_child.stderr.take();
 
@@ -939,6 +976,25 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     if let Some(lg) = &session_logger {
         lg.log_stop();
     }
+    if let Some(mut clip_child) = auto_clip_child {
+        if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
+            terminate_child(&mut clip_child, "kick-clipper");
+        } else {
+            println!("[*] Finishing final agy auto-clip pass...");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
+                    || !matches!(clip_child.try_wait(), Ok(None))
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            if matches!(clip_child.try_wait(), Ok(None)) {
+                terminate_child(&mut clip_child, "kick-clipper");
+            }
+        }
+    }
 
     if quit_requested.load(Ordering::Relaxed) && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
         println!("\n[*] Outro finished. Stream stopped cleanly.");
@@ -1088,6 +1144,8 @@ pub struct CliArgs {
     yes: bool,
     #[arg(long)]
     record_session: bool,
+    #[arg(long)]
+    auto_clip: bool,
     #[arg(long)]
     clip_dir: Option<PathBuf>,
     #[arg(long, default_value_t = DEFAULT_SEGMENT_SEC)]
@@ -1338,7 +1396,8 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         outro_path: args.outro.unwrap_or_else(|| gen_dir.join("outro.png")),
         intro_sec: args.intro_sec,
         outro_sec: args.outro_sec,
-        record_session: args.record_session || args.clip_dir.is_some(),
+        record_session: args.record_session || args.auto_clip || args.clip_dir.is_some(),
+        auto_clip: args.auto_clip,
         clip_dir: args.clip_dir,
         segment_sec: args.segment_sec,
     };
@@ -1538,6 +1597,7 @@ mod tests {
             intro_sec: 0.1,
             outro_sec: 0.1,
             record_session: false,
+            auto_clip: false,
             clip_dir: None,
             segment_sec: 20,
         };
@@ -1654,6 +1714,7 @@ mod tests {
             intro_sec: 0.1,
             outro_sec: 0.1,
             record_session: false,
+            auto_clip: false,
             clip_dir: None,
             segment_sec: 20,
         };
@@ -1788,6 +1849,7 @@ mod tests {
             intro_sec: 0.0,
             outro_sec: 1.0,
             record_session: true,
+            auto_clip: false,
             clip_dir: Some(sess_td.clone()),
             segment_sec: 20,
         };

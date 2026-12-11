@@ -145,3 +145,64 @@ def test_build_candidate_window_drops_fully_blocked_coming_soon_segment(tmp_path
     assert (
         build_candidate_window([seg], sig, manual_marks=[28.0], blocked_intervals=blocked) is None
     )
+
+
+def test_auto_agy_evaluates_active_segment_without_manual_mark_and_skips_dead_air(
+    tmp_path: Path,
+) -> None:
+    seg = SegmentRecord(
+        filename="seg_00002.ts",
+        path=tmp_path / "seg_00002.ts",
+        start_sec=40.0,
+        end_sec=60.0,
+    )
+    steady_gameplay = SegmentSignal(
+        filename="seg_00002.ts",
+        start_sec=40.0,
+        end_sec=60.0,
+        scene_cuts=0,
+        max_scd_score=4.5,
+        mean_scd_mafd=1.2,
+        peak_visual_sec=48.0,
+        peak_rms_db=-26.0,
+        mean_rms_db=-29.0,
+        peak_audio_sec=49.0,
+    )
+    auto_cand = build_candidate_window(
+        [seg],
+        steady_gameplay,
+        manual_marks=[],
+        blocked_intervals=[],
+        auto_agy=True,
+    )
+    assert auto_cand is not None
+    assert auto_cand.triggers == ["auto_agy_scan"]
+    assert (
+        build_candidate_window(
+            [seg],
+            steady_gameplay,
+            manual_marks=[],
+            blocked_intervals=[],
+            auto_agy=False,
+        )
+        is None
+    )
+
+    dead_air = SegmentSignal(
+        filename="seg_00002.ts",
+        start_sec=40.0,
+        end_sec=60.0,
+        scene_cuts=0,
+        max_scd_score=0.0,
+        mean_scd_mafd=0.02,
+        peak_visual_sec=40.0,
+        peak_rms_db=-80.0,
+        mean_rms_db=-85.0,
+        peak_audio_sec=40.0,
+    )
+    assert (
+        build_candidate_window(
+            [seg], dead_air, manual_marks=[], blocked_intervals=[], auto_agy=True
+        )
+        is None
+    )

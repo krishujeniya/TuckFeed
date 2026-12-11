@@ -81,6 +81,7 @@ fn integration_full_command_generation_and_privacy_isolation() {
         intro_sec: 4.0,
         outro_sec: 5.0,
         record_session: true,
+        auto_clip: false,
         clip_dir: None,
         segment_sec: 20,
     };

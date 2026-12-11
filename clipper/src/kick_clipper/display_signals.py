@@ -180,6 +180,7 @@ def build_candidate_window(
     manual_marks: list[float],
     blocked_intervals: list[TimeInterval],
     baseline_rms_db: float = -28.0,
+    auto_agy: bool = True,
 ) -> CandidateWindow | None:
     """Decide whether a newly closed segment warrants agy -p display evaluation."""
     if not recent_segments:
@@ -205,7 +206,11 @@ def build_candidate_window(
         score += min(0.6, 0.25 + signal.scene_cuts * 0.1)
 
     if not triggers:
-        return None
+        dead_air = signal.mean_rms_db <= -65.0 and signal.mean_scd_mafd <= 0.15
+        if not auto_agy or dead_air:
+            return None
+        triggers.append("auto_agy_scan")
+        score = 0.45
 
     raw_start = recent_segments[0].start_sec
     raw_end = recent_segments[-1].end_sec

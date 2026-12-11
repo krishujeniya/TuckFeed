@@ -114,6 +114,7 @@ def _process_segment_batch(
     last_approved_end: float | None,
     baseline_rms_db: float,
     publisher: LocalQueuePublisher,
+    auto_agy: bool = True,
 ) -> tuple[float | None, float]:
     events = load_events(session_dir)
     meta = load_session_metadata(session_dir)
@@ -135,6 +136,7 @@ def _process_segment_batch(
         marks,
         blocked,
         baseline_rms_db=baseline_rms_db,
+        auto_agy=auto_agy,
     )
     if candidate is None:
         return last_approved_end, next_baseline
@@ -210,6 +212,12 @@ def watch(
     announce_chat: Annotated[
         bool, typer.Option(help="Post clip-ready notice to Kick chat.")
     ] = False,
+    triggers_only: Annotated[
+        bool,
+        typer.Option(
+            help="Only call agy on audio/visual spikes instead of auto-scanning active segments."
+        ),
+    ] = False,
 ) -> None:
     """Watch a live `tuckfeed --record-session` stream and auto-clip highlights via `agy -p`."""
     sess, out = _resolve_session_and_out(session_dir, output_dir)
@@ -240,6 +248,7 @@ def watch(
                         last_approved_end=last_approved_end,
                         baseline_rms_db=baseline_rms_db,
                         publisher=publisher,
+                        auto_agy=not triggers_only,
                     )
                 except Exception as exc:  # noqa: BLE001
                     console.print(f"[red][err] {seg.filename}: {exc}[/red]")
@@ -265,6 +274,12 @@ def process(
         str | None, typer.Option(help="Kick channel slug for VOD timestamp alignment.")
     ] = None,
     model: Annotated[str | None, typer.Option(help="agy model override.")] = None,
+    triggers_only: Annotated[
+        bool,
+        typer.Option(
+            help="Only call agy on audio/visual spikes instead of auto-scanning active segments."
+        ),
+    ] = False,
 ) -> None:
     """Process all completed segments in a TuckFeed session directory once."""
     sess, out = _resolve_session_and_out(session_dir, output_dir)
@@ -290,6 +305,7 @@ def process(
             last_approved_end=last_approved_end,
             baseline_rms_db=baseline_rms_db,
             publisher=publisher,
+            auto_agy=not triggers_only,
         )
     console.print(f"[green][ok] Publish queue saved:[/green] {out / 'publish_guide.md'}")
 

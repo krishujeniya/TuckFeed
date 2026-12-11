@@ -34,24 +34,19 @@ Credentials are stored privately in `~/.config/tuckfeed/service.json` (`0600` pe
 
 ---
 
-## 3. Go Live & Auto-Clip on Kick
+## 3. Go Live & Auto-Clip on Kick (Zero-Touch)
 
-1. **Start your Kick stream with rolling session recording:**
+1. **One command — stream + `agy` auto-clipper together:**
    ```bash
-   tuckfeed --record-session
+   tuckfeed --auto-clip
    ```
-   - Press `m` anytime during stream to tag a manual highlight.
-   - Optional: `--clip-dir <DIR>` and `--segment-sec <5..120>` (default `20s`).
-2. **Start the live display + audio clipper in another terminal:**
-   ```bash
-   kick-clipper watch
-   ```
-   `kick-clipper watch` automatically detects the latest session in `~/.local/share/tuckfeed/sessions/`, ignores `[1] Coming Soon` privacy screens, judges display + audio highlights using `agy` CLI, cuts `10–180s` `.mp4` clips, sends a desktop notification, and copies each Kick title to your clipboard.
-3. **Publish queued clips on Kick.com:**
+   `tuckfeed --auto-clip` automatically records 20s segments and launches `kick-clipper watch` in the background. `agy` evaluates every active live display window automatically with **no `m` keypress needed** (ignoring `[1] Coming Soon`, `[2] Intro`, `[3] Outro`, and silent/frozen dead air), cuts `10–180s` `.mp4` clips, notifies your desktop, and copies each Kick title to your clipboard.
+   - Optional: `--clip-dir <DIR>` and `--segment-sec <5..120>` (default `20s`), or run `kick-clipper watch --triggers-only` to evaluate only audio/scene spikes.
+2. **Publish queued clips on Kick.com:**
    ```bash
    kick-clipper next
    ```
-   Open the printed Kick timestamp in your logged-in Kick browser, press `C`, confirm the slider, paste the clipboard title, and click **Publish**.
+   Open the printed Kick timestamp in your logged-in Kick browser, press `C`, confirm the slider, paste the clipboard title, and click **Publish** *(Kick's Public API does not yet expose a `POST /clips` endpoint — tracked in [KickDevDocs#71](https://github.com/KickEngineering/KickDevDocs/issues/71))*.
 
 ### Optional: Kick Official API Sync (`kick-clipper auth`)
 Configure `KICK_CLIENT_ID`, `KICK_CLIENT_SECRET`, and `KICK_CHANNEL_SLUG` (see [clipper/.env.example](../clipper/.env.example)), then run `kick-clipper auth` to align local timestamps directly against Kick's live `stream.start_time` (`kick-clipper status <slug>`) or pass `--announce-chat` to `kick-clipper watch`.

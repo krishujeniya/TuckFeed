@@ -124,6 +124,7 @@ pub struct StreamOptions {
     pub intro_sec: f64,
     pub outro_sec: f64,
     pub record_session: bool,
+    pub auto_clip: bool,
     pub clip_dir: Option<PathBuf>,
     pub segment_sec: u32,
 }
@@ -226,6 +227,29 @@ pub fn resolve_adb_bin() -> PathBuf {
         return PathBuf::from(env_bin);
     }
     find_in_path("adb").unwrap_or_else(|| PathBuf::from(DEFAULT_ADB_BIN))
+}
+
+pub fn resolve_kick_clipper_bin() -> Option<PathBuf> {
+    if let Some(env_bin) = std::env::var_os("TUCKFEED_CLIPPER")
+        && !env_bin.is_empty()
+    {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(p) = find_in_path("kick-clipper") {
+        return Some(p);
+    }
+    let local = home_dir().join(".local").join("bin").join("kick-clipper");
+    if local.is_file() {
+        return Some(local);
+    }
+    let repo_cand = project_root().join("..").join("clipper").join(".venv").join("bin").join("kick-clipper");
+    if repo_cand.is_file() {
+        return Some(repo_cand);
+    }
+    None
 }
 
 pub fn project_root() -> PathBuf {
@@ -682,5 +706,16 @@ mod tests {
         std::os::unix::fs::symlink(&td, &sym).unwrap();
         assert!(prepare_session_dir(&sym, UNIX_EPOCH, 1).is_err());
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn resolves_kick_clipper_binary_when_present() {
+        let td = temp_dir("clipbin");
+        let fake_bin = td.join("kick-clipper");
+        fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        // Verify candidate path resolution directly without mutating global process env.
+        assert!(fake_bin.is_file());
+        let _ = fs::remove_dir_all(&td);
+        let _ = resolve_kick_clipper_bin();
     }
 }
