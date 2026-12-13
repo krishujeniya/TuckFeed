@@ -759,6 +759,9 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             audio_sock: audio_sock.as_deref(),
             win_pipe: win_pipe.as_deref(),
             session_dir: session_logger.as_deref().map(SessionLogger::dir),
+            cam_slot: preflight.cam_slot.clone(),
+            cam_frame_path: preflight.cam_frame_path.as_deref(),
+            cam_capture_size: Some(&preflight.cam_capture_size),
             ffmpeg_bin: &preflight.ffmpeg_bin,
             encoder: &preflight.encoder,
             loglevel: "error",
@@ -1044,6 +1047,7 @@ impl FitArg {
 
 #[derive(Debug, Clone, ValueEnum)]
 enum CamPosArg {
+    Bar,
     Br,
     Bl,
     Tr,
@@ -1053,6 +1057,7 @@ enum CamPosArg {
 impl CamPosArg {
     fn as_str(&self) -> &'static str {
         match self {
+            Self::Bar => "bar",
             Self::Br => "br",
             Self::Bl => "bl",
             Self::Tr => "tr",
@@ -1120,7 +1125,7 @@ pub struct CliArgs {
     cam: bool,
     #[arg(long)]
     cam_device: Option<PathBuf>,
-    #[arg(long, value_enum, default_value_t = CamPosArg::Br)]
+    #[arg(long, value_enum, default_value_t = CamPosArg::Bar)]
     cam_pos: CamPosArg,
     #[arg(long)]
     adb_serial: Option<String>,
@@ -1357,6 +1362,17 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         return Err(TuckError::Validation(format!("Invalid fit mode: {fit_s}")));
     }
 
+    let use_bar_cam = args.cam
+        && args.cam_pos.as_str() == "bar"
+        && !args.no_banners
+        && fit_s == "contain"
+        && (mode_s == "pipe" || mode_s == "v4l2");
+    let banner_bot_path = if use_bar_cam {
+        gen_dir.join("banner_bot_cam.png")
+    } else {
+        gen_dir.join("banner_bot.png")
+    };
+
     let opts = StreamOptions {
         config_path: args.config.unwrap_or_else(resolve_default_config_path),
         mode: mode_s,
@@ -1391,7 +1407,7 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         fit_mode: fit_s.to_string(),
         use_banners: !args.no_banners,
         ad_dir: args.ad_dir.unwrap_or_else(default_ad_dir),
-        banner_bot_path: gen_dir.join("banner_bot.png"),
+        banner_bot_path,
         intro_path: args.intro.unwrap_or_else(|| gen_dir.join("intro.png")),
         outro_path: args.outro.unwrap_or_else(|| gen_dir.join("outro.png")),
         intro_sec: args.intro_sec,

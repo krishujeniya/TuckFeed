@@ -668,15 +668,29 @@ pub fn extract_keyed_emblem(logo_path: &Path) -> Option<RgbaImage> {
     Some(cropped)
 }
 
-fn save_rgb_png(img: &RgbaImage, path: &Path) -> Result<()> {
+fn ensure_private_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", parent.display())))?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
             .map_err(|e| TuckError::Runtime(format!("Failed chmod on {}: {e}", parent.display())))?;
     }
+    Ok(())
+}
+
+fn save_rgb_png(img: &RgbaImage, path: &Path) -> Result<()> {
+    ensure_private_parent(path)?;
     let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
     rgb.save_with_format(path, ImageFormat::Png)
+        .map_err(|e| TuckError::Runtime(format!("Failed writing PNG {}: {e}", path.display())))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| TuckError::Runtime(format!("Failed chmod 0600 on {}: {e}", path.display())))?;
+    Ok(())
+}
+
+fn save_rgba_png(img: &RgbaImage, path: &Path) -> Result<()> {
+    ensure_private_parent(path)?;
+    img.save_with_format(path, ImageFormat::Png)
         .map_err(|e| TuckError::Runtime(format!("Failed writing PNG {}: {e}", path.display())))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .map_err(|e| TuckError::Runtime(format!("Failed chmod 0600 on {}: {e}", path.display())))?;
@@ -800,12 +814,92 @@ pub fn ensure_slate_image(
     Ok(target_path.to_path_buf())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CamBarSlot {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+pub fn banner_cam_slot_size(bar_h: u32) -> (u32, u32) {
+    let pad_y = ((bar_h as f32 * 0.082).round() as u32).max(8);
+    let raw_h = bar_h.saturating_sub(pad_y * 2).max(36);
+    let cam_h = raw_h - (raw_h % 2);
+    let raw_w = ((cam_h as f64 * 16.0 / 9.0).round() as u32).max(64);
+    let cam_w = raw_w - (raw_w % 2);
+    (cam_w, cam_h)
+}
+
+fn draw_cam_frame_overlay(bar: &RgbaImage, slot: &CamBarSlot, scale: f32, accent: [u8; 3]) -> RgbaImage {
+    let mut frame = RgbaImage::new(slot.w, slot.h);
+    let hw = slot.w as f32 * 0.5;
+    let hh = slot.h as f32 * 0.5;
+    let radius = (12.0 * scale).max(6.0);
+    let border = (2.0 * scale).max(1.5);
+    let border_rgb = [accent[0], accent[1], accent[2]];
+
+    for y in 0..slot.h {
+        for x in 0..slot.w {
+            let px = x as f32 + 0.5 - hw;
+            let py = y as f32 + 0.5 - hh;
+            let d = sd_round_box(px, py, hw, hh, radius);
+            let bg = bar.get_pixel(slot.x + x, slot.y + y).0;
+            let out = if d >= 0.5 {
+                [bg[0], bg[1], bg[2], 255]
+            } else if d > -0.5 {
+                let t = (0.5 - d).clamp(0.0, 1.0);
+                [
+                    (border_rgb[0] as f32 * t + bg[0] as f32 * (1.0 - t)).round() as u8,
+                    (border_rgb[1] as f32 * t + bg[1] as f32 * (1.0 - t)).round() as u8,
+                    (border_rgb[2] as f32 * t + bg[2] as f32 * (1.0 - t)).round() as u8,
+                    255,
+                ]
+            } else if d >= -border + 0.5 {
+                [border_rgb[0], border_rgb[1], border_rgb[2], 255]
+            } else if d > -border - 0.5 {
+                let a = ((d + border + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                [border_rgb[0], border_rgb[1], border_rgb[2], a]
+            } else {
+                [0, 0, 0, 0]
+            };
+            frame.put_pixel(x, y, Rgba(out));
+        }
+    }
+    frame
+}
+
 pub fn ensure_banner_image(
     bot_path: &Path,
     resolution: &str,
     ad_dir: &Path,
     brand: &BrandConfig,
 ) -> Result<PathBuf> {
+    let (path, _) = ensure_banner_assets(bot_path, None, resolution, ad_dir, brand)?;
+    Ok(path)
+}
+
+pub fn ensure_banner_with_cam(
+    bot_path: &Path,
+    cam_frame_path: &Path,
+    resolution: &str,
+    ad_dir: &Path,
+    brand: &BrandConfig,
+) -> Result<(PathBuf, CamBarSlot)> {
+    let (path, slot) = ensure_banner_assets(bot_path, Some(cam_frame_path), resolution, ad_dir, brand)?;
+    Ok((
+        path,
+        slot.ok_or_else(|| TuckError::Runtime("Missing bottom-bar cam slot layout".into()))?,
+    ))
+}
+
+fn ensure_banner_assets(
+    bot_path: &Path,
+    cam_frame_path: Option<&Path>,
+    resolution: &str,
+    ad_dir: &Path,
+    brand: &BrandConfig,
+) -> Result<(PathBuf, Option<CamBarSlot>)> {
     if !ad_dir.exists() || fs::symlink_metadata(ad_dir).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
         return Err(TuckError::Validation(format!(
             "Invalid banner assets directory: {}",
@@ -829,7 +923,7 @@ pub fn ensure_banner_image(
         src_mt = src_mt.max(fs::metadata(&custom_font).map(|m| m.mtime()).unwrap_or(0));
     }
 
-    if bot_path.exists() {
+    if cam_frame_path.is_none() && bot_path.exists() {
         let r_bot = verify_safe_regular_file(bot_path, "bottom banner")?;
         let bot_mt = fs::metadata(&r_bot).map(|m| m.mtime()).unwrap_or(0);
         if bot_mt >= src_mt
@@ -837,7 +931,7 @@ pub fn ensure_banner_image(
         {
             let rgb = io.to_rgb8();
             if rgb.width() == width && rgb.height() == bar_h && rgb.get_pixel(0, 0).0 == [0, 0, 0] {
-                return Ok(r_bot);
+                return Ok((r_bot, None));
             }
         }
     }
@@ -897,10 +991,45 @@ pub fn ensure_banner_image(
     }
     let rx_end = width as f32 - (width as f32 * 0.042).round();
     let rx_start = rx_end - max_row_w;
-    let optical_cx = if soc_items.is_empty() {
-        width as f32 * 0.5
+
+    let bold_r = (5.0 * scale).round().max(2.0) as i32;
+    let title_crop = render_bold_tracked_text_layer(
+        &display_font,
+        &brand.title,
+        (62.0 * scale).max(28.0),
+        3.2 * scale,
+        [248, 250, 252, 255],
+        bold_r,
+    );
+    let title_w = title_crop.width() as f32;
+
+    let (optical_cx, tx, cam_slot) = if cam_frame_path.is_some() {
+        let (cam_w, cam_h) = banner_cam_slot_size(bar_h);
+        let right_bound = if soc_items.is_empty() { rx_end } else { rx_start };
+        let raw_gap = (right_bound - left_inner - title_w - cam_w as f32) / 3.0;
+        let gap = raw_gap.max(8.0 * scale);
+        let t_x = (left_inner + gap).round() as i32;
+        let c_x = (t_x as f32 + title_w + gap)
+            .round()
+            .clamp(0.0, width.saturating_sub(cam_w) as f32) as u32;
+        let c_y = bar_h.saturating_sub(cam_h) / 2;
+        (
+            t_x as f32 + title_w * 0.5,
+            t_x,
+            Some(CamBarSlot {
+                x: c_x,
+                y: c_y,
+                w: cam_w,
+                h: cam_h,
+            }),
+        )
     } else {
-        (left_inner + rx_start) * 0.5
+        let cx = if soc_items.is_empty() {
+            width as f32 * 0.5
+        } else {
+            (left_inner + rx_start) * 0.5
+        };
+        (cx, (cx - title_w * 0.5).round() as i32, None)
     };
 
     if let Some(l_im) = &logo_img {
@@ -921,22 +1050,22 @@ pub fn ensure_banner_image(
         24,
     );
     paste_rgba(&mut bar, &cg, 0, 0);
+    if let Some(slot) = &cam_slot {
+        let cam_glow = build_ambient_glow(
+            (width, bar_h),
+            (slot.x as f32 + slot.w as f32 * 0.5, bar_h as f32 * 0.5),
+            (slot.w as f32 * 0.65, slot.h as f32 * 0.56),
+            accent,
+            32,
+        );
+        paste_rgba(&mut bar, &cam_glow, 0, 0);
+    }
 
     if let Some(l_im) = &logo_img {
         let ly = (bar_h as i32 - l_im.height() as i32) / 2;
         paste_rgba(&mut bar, l_im, lx, ly);
     }
 
-    let bold_r = (5.0 * scale).round().max(2.0) as i32;
-    let title_crop = render_bold_tracked_text_layer(
-        &display_font,
-        &brand.title,
-        (62.0 * scale).max(28.0),
-        3.2 * scale,
-        [248, 250, 252, 255],
-        bold_r,
-    );
-    let tx = (optical_cx - title_crop.width() as f32 * 0.5).round() as i32;
     let ty = ((bar_h as f32 - title_crop.height() as f32) * 0.5).round() as i32;
     let mut title_shadow = RgbaImage::new(title_crop.width(), title_crop.height());
     for y in 0..title_crop.height() {
@@ -990,8 +1119,12 @@ pub fn ensure_banner_image(
         }
     }
 
+    if let (Some(frame_path), Some(slot)) = (cam_frame_path, &cam_slot) {
+        let frame_img = draw_cam_frame_overlay(&bar, slot, scale, accent);
+        save_rgba_png(&frame_img, frame_path)?;
+    }
     save_rgb_png(&bar, bot_path)?;
-    Ok(bot_path.to_path_buf())
+    Ok((bot_path.to_path_buf(), cam_slot))
 }
 
 #[cfg(test)]
@@ -1041,6 +1174,43 @@ mod tests {
         assert_eq!((im.width(), im.height()), (1280, 130));
         assert_eq!(im.get_pixel(0, 0).0, [0, 0, 0]);
         assert_eq!(im.get_pixel(1279, 129).0, [0, 0, 0]);
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn generates_bottom_bar_cam_slot_and_rounded_frame() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("tuckfeed_cam_ban_{nanos}"));
+        let ad = td.join("ad");
+        fs::create_dir_all(&ad).unwrap();
+        let brand = BrandConfig {
+            title: "AI DRAGO".into(),
+            accent_rgb: [40, 224, 248],
+            socials: vec![
+                SocialEntry {
+                    platform: "x".into(),
+                    handle: "@krishujeniya".into(),
+                },
+                SocialEntry {
+                    platform: "instagram".into(),
+                    handle: "@krishujeniya".into(),
+                },
+            ],
+            source_mtime: 0,
+        };
+        let bot = td.join("bot_cam.png");
+        let frame = td.join("cam_frame.png");
+        let (rb, slot) = ensure_banner_with_cam(&bot, &frame, "1920x1080", &ad, &brand).unwrap();
+        let bar_im = image::open(rb).unwrap().to_rgb8();
+        assert_eq!((bar_im.width(), bar_im.height()), (1920, 194));
+        assert_eq!((slot.w, slot.h), (288, 162));
+        assert!(slot.x > 800 && slot.x + slot.w < 1650, "unexpected slot.x={}", slot.x);
+        assert_eq!(slot.y, 16);
+
+        let frm_im = image::open(frame).unwrap().to_rgba8();
+        assert_eq!((frm_im.width(), frm_im.height()), (288, 162));
+        assert_eq!(frm_im.get_pixel(144, 81).0[3], 0, "center must be transparent");
+        assert_eq!(frm_im.get_pixel(0, 0).0[3], 255, "outer corner must be opaque");
         let _ = fs::remove_dir_all(&td);
     }
 }

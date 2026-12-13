@@ -6,8 +6,8 @@ use crate::config::{
     resolve_ffmpeg_bin, resolve_libzmq_path, validate_tee_safe_path, verify_private_path,
 };
 use crate::slates::{
-    SlateKind, banner_bar_height, ensure_banner_image, ensure_slate_image, load_brand_config,
-    parse_resolution,
+    CamBarSlot, SlateKind, banner_bar_height, ensure_banner_image, ensure_banner_with_cam,
+    ensure_slate_image, load_brand_config, parse_resolution,
 };
 use regex::Regex;
 use rustls::pki_types::ServerName;
@@ -209,6 +209,14 @@ pub fn default_bitrate_kbps(resolution: &str, fps: u32) -> u32 {
     }
 }
 
+pub fn banner_bar_cam_active(opts: &StreamOptions) -> bool {
+    (opts.mode == "pipe" || opts.mode == "v4l2")
+        && opts.fit_mode == "contain"
+        && opts.use_banners
+        && opts.enable_cam
+        && opts.cam_pos == "bar"
+}
+
 pub fn cam_overlay_expr(opts: &StreamOptions, height: u32) -> String {
     let margin_x = 16;
     let bar_offset = if (opts.mode == "pipe" || opts.mode == "v4l2") && opts.fit_mode == "contain" && opts.use_banners {
@@ -296,6 +304,9 @@ pub struct FfmpegBuildInput<'a> {
     pub audio_sock: Option<&'a Path>,
     pub win_pipe: Option<&'a Path>,
     pub session_dir: Option<&'a Path>,
+    pub cam_slot: Option<CamBarSlot>,
+    pub cam_frame_path: Option<&'a Path>,
+    pub cam_capture_size: Option<&'a str>,
     pub ffmpeg_bin: &'a Path,
     pub encoder: &'a str,
     pub loglevel: &'a str,
@@ -328,7 +339,7 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             "Bitrate must be between {MIN_BITRATE_KBPS} and {MAX_BITRATE_KBPS} kbps"
         )));
     }
-    if !matches!(opts.cam_pos.as_str(), "br" | "bl" | "tr" | "tl") {
+    if !matches!(opts.cam_pos.as_str(), "bar" | "br" | "bl" | "tr" | "tl") {
         return Err(TuckError::Validation(format!("Invalid cam position: {}", opts.cam_pos)));
     }
     if !display_regex().is_match(&opts.display) {
@@ -471,14 +482,25 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
     }
 
     let mut cam_idx = None;
+    let mut cam_frame_idx = None;
+    let bar_cam_slot = if banner_bar_cam_active(opts) {
+        inp.cam_slot.clone()
+    } else {
+        None
+    };
     if opts.enable_cam {
+        let cap_size = inp.cam_capture_size.unwrap_or(if bar_cam_slot.is_some() {
+            "640x480"
+        } else {
+            "320x240"
+        });
         cmd.extend([
             "-f".into(),
             "v4l2".into(),
             "-input_format".into(),
             "yuyv422".into(),
             "-video_size".into(),
-            "320x240".into(),
+            cap_size.into(),
             "-framerate".into(),
             "30".into(),
             "-i".into(),
@@ -486,6 +508,13 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         ]);
         cam_idx = Some(next_idx);
         next_idx += 1;
+        if bar_cam_slot.is_some()
+            && let Some(fp) = inp.cam_frame_path
+        {
+            cmd.extend(["-i".into(), fp.to_string_lossy().into_owned()]);
+            cam_frame_idx = Some(next_idx);
+            next_idx += 1;
+        }
     }
 
     let game_audio_ref = if opts.mode == "pipe" {
@@ -547,8 +576,30 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             }
         };
         if let Some(ci) = cam_idx {
-            let pos = cam_overlay_expr(opts, rh);
-            format!("{fit_chain}[base];[{ci}:v]format=yuv420p[cam];[base][cam]overlay={pos}:shortest=1,format=nv12[live]")
+            if let Some(slot) = bar_cam_slot {
+                let bar_y = rh - banner_bar_height(rh) + slot.y;
+                let cam_x = slot.x;
+                let cw = slot.w;
+                let ch = slot.h;
+                if let Some(fi) = cam_frame_idx {
+                    format!(
+                        "{fit_chain}[base];\
+                         [{ci}:v]scale={cw}:{ch}:force_original_aspect_ratio=increase,crop={cw}:{ch},setsar=1,format=yuv420p[cam];\
+                         [base][cam]overlay={cam_x}:{bar_y}:shortest=1[base_cam];\
+                         [{fi}:v]format=rgba[cam_frm];\
+                         [base_cam][cam_frm]overlay={cam_x}:{bar_y},format=nv12[live]"
+                    )
+                } else {
+                    format!(
+                        "{fit_chain}[base];\
+                         [{ci}:v]scale={cw}:{ch}:force_original_aspect_ratio=increase,crop={cw}:{ch},setsar=1,format=yuv420p[cam];\
+                         [base][cam]overlay={cam_x}:{bar_y}:shortest=1,format=nv12[live]"
+                    )
+                }
+            } else {
+                let pos = cam_overlay_expr(opts, rh);
+                format!("{fit_chain}[base];[{ci}:v]format=yuv420p[cam];[base][cam]overlay={pos}:shortest=1,format=nv12[live]")
+            }
         } else {
             format!("{fit_chain},format=nv12[live]")
         }
@@ -825,6 +876,32 @@ pub struct PreflightResult {
     pub mic: Option<String>,
     pub encoder: String,
     pub ffmpeg_bin: PathBuf,
+    pub cam_slot: Option<CamBarSlot>,
+    pub cam_frame_path: Option<PathBuf>,
+    pub cam_capture_size: String,
+}
+
+fn detect_cam_capture_size(ffmpeg_bin: &Path, cam_device: &Path, prefer_hd: bool) -> String {
+    if !prefer_hd {
+        return "320x240".into();
+    }
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-f", "v4l2", "-list_formats", "all", "-i"])
+        .arg(cam_device);
+    for (k, v) in build_ffmpeg_env_for(ffmpeg_bin) {
+        cmd.env(k, v);
+    }
+    if let Ok(out) = cmd.output() {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if combined.contains("640x480") {
+            return "640x480".into();
+        }
+    }
+    "320x240".into()
 }
 
 pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<PreflightResult> {
@@ -885,15 +962,32 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
         );
     }
 
+    let mut cam_slot = None;
+    let mut cam_frame_path = None;
     if (opts.mode == "pipe" || opts.mode == "v4l2") && opts.fit_mode == "contain" && opts.use_banners {
         let brand = load_brand_config(&opts.ad_dir, opts.brand_title.as_deref(), &opts.brand_socials);
-        ensure_banner_image(&opts.banner_bot_path, &opts.resolution, &opts.ad_dir, &brand)?;
-        println!("[ok] Bottom bar: borderless brand strip ready (0px top space)");
+        if banner_bar_cam_active(opts) {
+            let frame_path = crate::config::generated_assets_dir().join("cam_frame.png");
+            let (_, slot) =
+                ensure_banner_with_cam(&opts.banner_bot_path, &frame_path, &opts.resolution, &opts.ad_dir, &brand)?;
+            println!(
+                "[ok] Bottom bar: borderless brand strip + face cam ({}x{} @ {},{}) ready",
+                slot.w, slot.h, slot.x, slot.y
+            );
+            cam_slot = Some(slot);
+            cam_frame_path = Some(frame_path);
+        } else {
+            ensure_banner_image(&opts.banner_bot_path, &opts.resolution, &opts.ad_dir, &brand)?;
+            println!("[ok] Bottom bar: borderless brand strip ready (0px top space)");
+        }
     }
 
-    if opts.enable_cam {
+    let cam_capture_size = if opts.enable_cam {
         validate_char_device(&opts.cam_device, dev_video_regex(), "cam-device")?;
-    }
+        detect_cam_capture_size(&ffmpeg_bin, &opts.cam_device, cam_slot.is_some())
+    } else {
+        "320x240".into()
+    };
     if opts.mode == "v4l2" {
         let dev = opts
             .v4l2_device
@@ -972,7 +1066,18 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
     };
 
     println!("[ok] Encoder: {encoder}");
-    println!("[ok] Camera: {}", if opts.enable_cam { "ON" } else { "OFF" });
+    println!(
+        "[ok] Camera: {}",
+        if opts.enable_cam {
+            if let Some(slot) = &cam_slot {
+                format!("ON (bottom bar {}x{} @ {},{}, capture {cam_capture_size})", slot.w, slot.h, slot.x, slot.y)
+            } else {
+                format!("ON (pos={}, capture {cam_capture_size})", opts.cam_pos)
+            }
+        } else {
+            "OFF".into()
+        }
+    );
     if opts.hide_on_switch {
         println!("[ok] Privacy guard: STRICT (auto Coming Soon on window/terminal switch)");
     } else {
@@ -983,6 +1088,9 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
         mic,
         encoder,
         ffmpeg_bin,
+        cam_slot,
+        cam_frame_path,
+        cam_capture_size,
     })
 }
 
@@ -1144,6 +1252,9 @@ mod tests {
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
                 session_dir: None,
+                cam_slot: None,
+                cam_frame_path: None,
+                cam_capture_size: None,
                 ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
                 encoder: "h264_vaapi",
                 loglevel: "error",
@@ -1169,6 +1280,9 @@ mod tests {
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
                 session_dir: Some(Path::new("/tmp/tuckfeed_sess_1")),
+                cam_slot: None,
+                cam_frame_path: None,
+                cam_capture_size: None,
                 ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
                 encoder: "h264_vaapi",
                 loglevel: "error",
@@ -1199,6 +1313,9 @@ mod tests {
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
                 session_dir: None,
+                cam_slot: None,
+                cam_frame_path: None,
+                cam_capture_size: None,
                 ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
                 encoder: "libx264",
                 loglevel: "error",
@@ -1224,6 +1341,9 @@ mod tests {
                     audio_sock: Some(Path::new("/tmp/a")),
                     win_pipe: None,
                     session_dir: None,
+                    cam_slot: None,
+                    cam_frame_path: None,
+                    cam_capture_size: None,
                     ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
                     encoder: "h264_vaapi",
                     loglevel: "error",
@@ -1242,5 +1362,75 @@ mod tests {
         drop(l1);
         assert!(InstanceLock::acquire(Some(&td)).is_ok());
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn builds_bottom_bar_cam_overlay_and_falls_back_when_no_banner() {
+        let mut opts = dummy_opts();
+        opts.enable_mic = false;
+        opts.cam_pos = "bar".into();
+        let target = StreamTarget {
+            name: "Kick".into(),
+            scheme: "rtmps".into(),
+            host: "fa723fc1b171.global-contribute.live-video.net".into(),
+            port: 443,
+            app_path: "/app".into(),
+            stream_key: "sk_test_12345678".into(),
+        };
+        let slot = CamBarSlot {
+            x: 1130,
+            y: 16,
+            w: 288,
+            h: 162,
+        };
+        let cmd = build_ffmpeg_command(
+            &opts,
+            std::slice::from_ref(&target),
+            &FfmpegBuildInput {
+                monitor_source: None,
+                mic_source: None,
+                pipe_path: Some(Path::new("/run/user/1000/mobile.mkv")),
+                video_sock: Some(Path::new("/run/user/1000/v.sock")),
+                audio_sock: Some(Path::new("/run/user/1000/a.sock")),
+                win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                session_dir: None,
+                cam_slot: Some(slot),
+                cam_frame_path: Some(Path::new("/tmp/cam_frame.png")),
+                cam_capture_size: Some("640x480"),
+                ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
+                encoder: "h264_vaapi",
+                loglevel: "error",
+            },
+        )
+        .unwrap();
+        let joined = cmd.join(" ");
+        assert!(joined.contains("-video_size 640x480"));
+        assert!(joined.contains("scale=288:162:force_original_aspect_ratio=increase,crop=288:162"));
+        assert!(joined.contains("overlay=1130:902:shortest=1[base_cam]"));
+        assert!(joined.contains("[base_cam][cam_frm]overlay=1130:902,format=nv12[live]"));
+
+        // Non-contain fit mode falls back cleanly to corner overlay instead of bar slot.
+        opts.fit_mode = "blur".into();
+        let blur_cmd = build_ffmpeg_command(
+            &opts,
+            std::slice::from_ref(&target),
+            &FfmpegBuildInput {
+                monitor_source: None,
+                mic_source: None,
+                pipe_path: Some(Path::new("/run/user/1000/mobile.mkv")),
+                video_sock: Some(Path::new("/run/user/1000/v.sock")),
+                audio_sock: Some(Path::new("/run/user/1000/a.sock")),
+                win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                session_dir: None,
+                cam_slot: None,
+                cam_frame_path: None,
+                cam_capture_size: Some("320x240"),
+                ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
+                encoder: "h264_vaapi",
+                loglevel: "error",
+            },
+        )
+        .unwrap();
+        assert!(blur_cmd.join(" ").contains("overlay=W-w-16:H-h-16:shortest=1,format=nv12[live]"));
     }
 }
