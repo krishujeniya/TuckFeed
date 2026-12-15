@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/krishujeniya/TuckFeed.git"
-DEFAULT_INSTALL_DIR="${TUCKFEED_INSTALL_DIR:-${HOME}/.local/share/tuckfeed}"
+DEFAULT_INSTALL_DIR="${TUCKFEED_INSTALL_DIR:-${HOME}/.local/share/tuckfeed-repo}"
 
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 PROJECT_DIR=""
@@ -39,10 +39,19 @@ fi
 STREAMER_DIR="${PROJECT_DIR}/streamer"
 CLIPPER_DIR="${PROJECT_DIR}/clipper"
 
+for rcmd in ffmpeg scrcpy adb; do
+    if ! command -v "${rcmd}" >/dev/null 2>&1; then
+        echo "[warn] Runtime dependency '${rcmd}' not found in PATH."
+    fi
+done
+
 mkdir -p "${STREAMER_DIR}/assets/generated"
 chmod 700 "${STREAMER_DIR}/bin" "${PROJECT_DIR}/scripts" "${STREAMER_DIR}/assets/generated"
 chmod 700 "${STREAMER_DIR}/bin/tuckfeed" "${PROJECT_DIR}/scripts/install.sh"
 find "${STREAMER_DIR}/src" "${STREAMER_DIR}/tests" -type f -name '*.rs' -exec chmod 600 {} +
+if [[ -d "${CLIPPER_DIR}/src" ]]; then
+    find "${CLIPPER_DIR}/src" "${CLIPPER_DIR}/tests" -type f -name '*.py' -exec chmod 600 {} +
+fi
 
 echo "[*] Building TuckFeed streamer release binary..."
 (cd "${STREAMER_DIR}" && cargo build --release)
@@ -69,7 +78,7 @@ case ":${PATH}:" in
 esac
 
 if [[ ! -f "${HOME}/.config/tuckfeed/service.json" && ! -f "${STREAMER_DIR}/config/local/service.json" ]]; then
-    echo "[next] Run 'tuckfeed --init' to configure Kick / YouTube, then 'tuckfeed --check'."
+    echo "[next] Run 'tuckfeed -i' to configure Kick / YouTube, then 'tuckfeed -c'."
 else
-    echo "[next] Run 'tuckfeed --record-session' to stream and 'kick-clipper watch' to auto-clip."
+    echo "[next] Run 'tuckfeed' (toggle [c] Cam, [v] Mic, [x] Auto-Clip live) or 'tuckfeed --auto-clip'."
 fi

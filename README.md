@@ -20,14 +20,15 @@ curl -fsSL https://raw.githubusercontent.com/krishujeniya/TuckFeed/main/scripts/
 
 1. **Connect your Kick stream key:**
    ```bash
-   tuckfeed --init
-   tuckfeed --check
+   tuckfeed -i
+   tuckfeed -c
    ```
-2. **Go live on Kick with zero-touch `agy` auto-clipping (single command):**
+2. **Go live on Kick with zero-touch `agy` auto-clipping:**
+   Run `tuckfeed` and press `x` in the live terminal controls (or launch directly with `tuckfeed --auto-clip`):
    ```bash
-   tuckfeed --auto-clip
+   tuckfeed
    ```
-   `tuckfeed --auto-clip` automatically records 20s segments and runs `kick-clipper watch` in the background using `agy` CLI—no `m` keypress or second terminal required.
+   Toggling `x` (or `--auto-clip`) records 20s segments and runs `kick-clipper watch` in the background using `agy` CLI—no `m` keypress or second terminal required.
 3. **Publish queued clips on Kick.com** *(required until Kick ships [KickDevDocs#71](https://github.com/KickEngineering/KickDevDocs/issues/71))*:
    ```bash
    kick-clipper next
@@ -52,6 +53,10 @@ curl -fsSL https://raw.githubusercontent.com/krishujeniya/TuckFeed/main/scripts/
 | `1` | Switch to **Coming Soon** privacy screen |
 | `2` | Switch to **Mobile Screen** |
 | `3`–`9` | Switch to an open **Desktop Window** |
+| `c` | Toggle **Face Cam** (`ON` / `OFF`) |
+| `a` | Mute / unmute **Stream Audio** |
+| `v` | Mute / unmute **Microphone** |
+| `x` | Toggle **Auto-Clipper** (`kick-clipper watch`) |
 | `m` | Mark a manual highlight timestamp in `events.jsonl` |
 | `r` | Refresh the open window list |
 | `q` | Play **Outro** and end stream cleanly (press `q` twice to skip outro) |

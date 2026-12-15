@@ -22,8 +22,8 @@ From a local clone, run `make install` (or `make check` to run all Rust and Pyth
 ## 2. Configure Streamer (`tuckfeed`)
 
 ```bash
-tuckfeed --init
-tuckfeed --check
+tuckfeed -i
+tuckfeed -c
 ```
 
 Credentials are stored privately in `~/.config/tuckfeed/service.json` (`0600` permissions). Pass `--allow-insecure-rtmp` only if using plain `rtmp://`.
@@ -36,11 +36,12 @@ Credentials are stored privately in `~/.config/tuckfeed/service.json` (`0600` pe
 
 ## 3. Go Live & Auto-Clip on Kick (Zero-Touch)
 
-1. **One command — stream + `agy` auto-clipper together:**
+1. **Start streaming and toggle auto-clipping live (or pass `--auto-clip`):**
    ```bash
-   tuckfeed --auto-clip
+   tuckfeed
    ```
-   `tuckfeed --auto-clip` automatically records 20s segments and launches `kick-clipper watch` in the background. `agy` evaluates every active live display window automatically with **no `m` keypress needed** (ignoring `[1] Coming Soon`, `[2] Intro`, `[3] Outro`, and silent/frozen dead air), cuts `10–180s` `.mp4` clips, notifies your desktop, and copies each Kick title to your clipboard.
+   Press `x` in the terminal UI at any time to start/stop background `kick-clipper watch` recording (or run `tuckfeed --auto-clip`). `agy` evaluates every active live display window automatically with **no `m` keypress needed** (ignoring `[1] Coming Soon`, `[2] Intro`, `[3] Outro`, and silent/frozen dead air), cuts `10–180s` `.mp4` clips, notifies your desktop, and copies each Kick title to your clipboard.
+   - Live terminal toggles: `c` (Face Cam ON/OFF), `a` (Stream Audio ON/OFF), `v` (Mic ON/OFF), `x` (Auto-Clip ON/OFF).
    - Optional: `--clip-dir <DIR>` and `--segment-sec <5..120>` (default `20s`), or run `kick-clipper watch --triggers-only` to evaluate only audio/scene spikes.
 2. **Publish queued clips on Kick.com:**
    ```bash
@@ -59,6 +60,10 @@ By default, only the **`*`-selected** screen is streamed (`* [2] Mobile Screen` 
 - `1` — Lock **Coming Soon** privacy screen
 - `2` — Switch to **Mobile Screen** (isolated `scrcpy` feed)
 - `3`–`9` — Switch to an open desktop window
+- `c` — Toggle **Face Cam** (`ON` / `OFF`)
+- `a` — Mute / unmute **Stream Audio**
+- `v` — Mute / unmute **Microphone**
+- `x` — Toggle **Auto-Clipper** (`kick-clipper watch`)
 - `m` — Mark highlight timestamp for `kick-clipper`
 - `r` — Refresh open window list
 - `q` — Play **Outro** and stop broadcast cleanly (`q` again skips outro)

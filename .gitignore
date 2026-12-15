@@ -16,7 +16,7 @@ clips_output/
 sessions/
 *.mp4
 *.mkv
-*.ts
+seg_*.ts
 
 # Secrets & local runtime credentials
 .env
@@ -24,6 +24,8 @@ sessions/
 !.env.example
 tokens.json
 .tokens.json
+app.json
+.app.json
 
 # Lockfiles (preserve streamer/Cargo.lock & clipper/uv.lock)
 *.lock
