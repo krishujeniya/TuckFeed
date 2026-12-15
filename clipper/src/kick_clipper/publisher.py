@@ -169,11 +169,24 @@ def _atomic_write_text(dest: Path, content: str) -> None:
         raise
 
 
+def _ensure_private_dir(path: Path) -> None:
+    existed = path.exists()
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise PermissionError(f"Refusing symlink directory: {path}")
+    if not existed:
+        os.chmod(path, 0o700)
+
+
 @contextlib.contextmanager
 def _queue_lock(output_dir: Path) -> Iterator[None]:
-    output_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(output_dir)
     lock_path = output_dir / ".queue.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock_file:
+    if lock_path.is_symlink():
+        raise PermissionError(f"Refusing symlink lock file: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    fd = os.open(lock_path, flags, 0o600)
+    with os.fdopen(fd, "a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
             yield

@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import threading
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -97,15 +98,25 @@ def _write_private_json(payload: dict, dest: Path) -> Path:
     return dest
 
 
+def _read_private_json(src: Path) -> dict | None:
+    if src.parent.is_symlink() or src.is_symlink():
+        raise PermissionError(f"Refusing symlink private file: {src}")
+    if not src.is_file():
+        return None
+    st = src.stat()
+    if st.st_uid != os.geteuid():
+        raise PermissionError(f"Refusing untrusted owner on private file: {src}")
+    if (st.st_mode & 0o077) != 0:
+        raise PermissionError(f"Insecure permissions on private file (expected 0600): {src}")
+    return json.loads(src.read_text(encoding="utf-8"))
+
+
 def save_tokens(tokens: dict, path: Path | None = None) -> Path:
     return _write_private_json(tokens, path or default_token_path())
 
 
 def load_tokens(path: Path | None = None) -> dict | None:
-    src = path or default_token_path()
-    if not src.is_file():
-        return None
-    return json.loads(src.read_text(encoding="utf-8"))
+    return _read_private_json(path or default_token_path())
 
 
 def save_app_config(
@@ -126,10 +137,7 @@ def save_app_config(
 
 
 def load_app_config(path: Path | None = None) -> dict | None:
-    src = path or default_app_config_path()
-    if not src.is_file():
-        return None
-    return json.loads(src.read_text(encoding="utf-8"))
+    return _read_private_json(path or default_app_config_path())
 
 
 def align_vod_offset(
@@ -176,14 +184,22 @@ def capture_localhost_callback(
     done = threading.Event()
 
     class _Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 2.0
+
         def do_GET(self) -> None:  # noqa: N802
             req = urlparse(self.path)
             if req.path != expected_path:
                 self.send_response(404)
                 self.end_headers()
                 return
-            captured["query"] = req.query
             params = parse_qs(req.query)
+            if "code" not in params and "error" not in params:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"Missing OAuth code or error parameter")
+                return
+            captured["query"] = req.query
             if "error" in params:
                 self.send_response(400)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -244,14 +260,8 @@ def _serve_until_done(
     done: threading.Event,
     timeout_sec: float,
 ) -> None:
-    deadline = threading.Event()
-
-    def _stopper() -> None:
-        done.wait(timeout=timeout_sec)
-        deadline.set()
-
-    threading.Thread(target=_stopper, daemon=True).start()
-    while not done.is_set() and not deadline.is_set():
+    deadline = time.monotonic() + timeout_sec
+    while not done.is_set() and time.monotonic() < deadline:
         server.handle_request()
 
 
@@ -264,7 +274,7 @@ def extract_oauth_code(callback_url_or_query: str, expected_state: str) -> str:
         desc = params.get("error_description", [""])[0]
         detail = f" ({desc})" if desc else ""
         raise ValueError(f"OAuth authorization failed: {err}{detail}")
-    if params.get("state", [""])[0] != expected_state:
+    if not secrets.compare_digest(params.get("state", [""])[0], expected_state):
         raise ValueError("OAuth state mismatch")
     code = params.get("code", [""])[0]
     if not code:

@@ -96,3 +96,19 @@ def test_load_events_and_segments_tolerate_torn_trailing_lines_and_xdg(
     assert [s.filename for s in load_segments(sess)] == ["seg_00000.ts"]
     assert len(load_events(sess)) == 1
     assert find_latest_session_dir() == sess
+
+    # Corrupt mid-file line (not trailing line) must raise ValueError instead of silent drop.
+    (sess / "events.jsonl").write_text(
+        '{"type":"stream_start"\n{"type":"mark","offset_sec":1.0,"ts_ms":2}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        load_events(sess)
+
+    # Exact end-of-stream private event (stream_end_sec == active_private_start) stays blocked.
+    exact_ev = [
+        SceneEvent(type="stream_start", offset_sec=0.0, ts_ms=1),
+        SceneEvent(type="scene", offset_sec=50.0, scene=1, label="coming_soon", ts_ms=50000),
+    ]
+    blocked = compute_private_intervals(exact_ev, stream_end_sec=50.0, padding_sec=2.0)
+    assert blocked == [TimeInterval(start_sec=48.0, end_sec=50.0)]

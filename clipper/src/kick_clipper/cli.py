@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import time
 import webbrowser
@@ -10,6 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
+import httpx
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -63,16 +65,45 @@ app = typer.Typer(
 console = Console()
 
 
+_SAFE_DOTENV_KEYS = frozenset(
+    {
+        "KICK_CLIENT_ID",
+        "KICK_CLIENT_SECRET",
+        "KICK_REDIRECT_URI",
+        "KICK_CHANNEL_SLUG",
+        "KICK_CLIPPER_OUTPUT_DIR",
+        "KICK_CLIPPER_AGY_MODEL",
+    }
+)
+
+
+def _strip_dotenv_value(raw_val: str) -> str:
+    val = raw_val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+        return val[1:-1]
+    if "#" in val:
+        idx = val.find(" #")
+        if idx != -1:
+            val = val[:idx]
+        elif val.startswith("#"):
+            val = ""
+    return val.strip()
+
+
 def _load_dotenv_defaults() -> None:
-    """Populate unset env vars from local .env files without overriding explicit env."""
+    """Populate unset safe Kick env vars from local .env files without overriding env."""
+    uid = os.geteuid()
     candidates = [
         Path.cwd() / ".env",
         Path(__file__).resolve().parents[2] / ".env",
     ]
     for path in candidates:
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             continue
         try:
+            st = path.stat()
+            if st.st_uid != uid:
+                continue
             for raw in path.read_text(encoding="utf-8").splitlines():
                 line = raw.strip()
                 if not line or line.startswith("#") or "=" not in line:
@@ -81,11 +112,21 @@ def _load_dotenv_defaults() -> None:
                     line = line[len("export ") :].strip()
                 key, val = line.split("=", 1)
                 key = key.strip()
-                val = val.strip().strip("\"'")
-                if key:
-                    os.environ.setdefault(key, val)
+                if key not in _SAFE_DOTENV_KEYS:
+                    continue
+                parsed = _strip_dotenv_value(val)
+                if parsed:
+                    os.environ.setdefault(key, parsed)
         except OSError:
             continue
+
+
+def _sanitize_chat_title(title: str) -> str:
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f]+", " ", title)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"@\S+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned.lstrip("/!")[:120]
 
 
 def _resolve_session_and_out(
@@ -97,7 +138,7 @@ def _resolve_session_and_out(
     if sess is None or not sess.is_dir():
         raise typer.BadParameter(
             "No TuckFeed session directory found. "
-            "Start `tuckfeed --record-session` or pass --session-dir."
+            "Start `tuckfeed -x` / `--auto-clip` or pass --session-dir."
         )
     env_out = os.environ.get("KICK_CLIPPER_OUTPUT_DIR", "").strip()
     out = output_dir or (Path(env_out).expanduser() if env_out else (sess / "clips_output"))
@@ -113,7 +154,9 @@ def _with_kick_refresh[T](fn: Callable[[KickApiClient], T]) -> T:
     with KickApiClient(access_token=access) as api:
         try:
             return fn(api)
-        except Exception:
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 401:
+                raise
             refresh = tokens.get("refresh_token")
             cid = os.environ.get("KICK_CLIENT_ID") or app_cfg.get("client_id")
             csec = os.environ.get("KICK_CLIENT_SECRET") or app_cfg.get("client_secret")
@@ -170,6 +213,9 @@ def _process_segment_batch(
     if signal.mean_rms_db > -80.0:
         next_baseline = round(0.7 * baseline_rms_db + 0.3 * signal.mean_rms_db, 2)
 
+    min_start = (
+        (last_approved_end + KICK_CLIP_COOLDOWN_SEC) if last_approved_end is not None else None
+    )
     recent = [s for s in all_segments if s.end_sec <= seg.end_sec][-3:]
     candidate = build_candidate_window(
         recent,
@@ -178,6 +224,7 @@ def _process_segment_batch(
         blocked,
         baseline_rms_db=baseline_rms_db,
         auto_agy=auto_agy,
+        min_start_sec=min_start,
     )
     if candidate is None:
         return last_approved_end, next_baseline
@@ -188,8 +235,10 @@ def _process_segment_batch(
         return last_approved_end, next_baseline
 
     workdir = output_dir / ".work"
-    contact_sheet, preview_mp4 = prepare_agy_artifacts(candidate, workdir)
+    contact_sheet: Path | None = None
+    preview_mp4: Path | None = None
     try:
+        contact_sheet, preview_mp4 = prepare_agy_artifacts(candidate, workdir)
         verdict = judge_candidate_with_agy(
             candidate, contact_sheet, preview_mp4, workdir, model=model
         )
@@ -197,9 +246,12 @@ def _process_segment_batch(
         for stale in (
             contact_sheet,
             preview_mp4,
+            workdir / f"{candidate.window_id}_display.jpg",
+            workdir / f"{candidate.window_id}_preview.mp4",
             workdir / f"{candidate.window_id}.ffconcat",
         ):
-            stale.unlink(missing_ok=True)
+            if stale is not None:
+                stale.unlink(missing_ok=True)
     bounds = clamp_clip_bounds(verdict, candidate, last_approved_end)
     if bounds is None:
         console.print(f"[dim][-] Skipped {candidate.window_id}: {verdict.hook_reason}[/dim]")
@@ -212,9 +264,7 @@ def _process_segment_batch(
             all_segments, start_sec, end_sec, output_dir / f"{clip_id}.mp4", workdir
         )
     finally:
-        (workdir / f"cut_{output_dir.name}_{clip_id}.ffconcat").unlink(missing_ok=True)
-        for leftover in workdir.glob("cut_*.ffconcat"):
-            leftover.unlink(missing_ok=True)
+        (workdir / f"cut_{clip_id}.ffconcat").unlink(missing_ok=True)
 
     vod_start = align_vod_offset(start_sec, meta.get("started_iso"), kick_start_iso)
     vod_end = align_vod_offset(end_sec, meta.get("started_iso"), kick_start_iso)
@@ -238,8 +288,11 @@ def _process_segment_batch(
     )
 
     if announce_chat and broadcaster_id is not None:
+        safe_title = _sanitize_chat_title(cue.title) or "New Highlight"
         try:
-            msg = f'[Clip Ready] "{cue.title}" @ {cue.kick_vod_timestamp} ({cue.duration_sec:.0f}s)'
+            msg = (
+                f'[Clip Ready] "{safe_title}" @ {cue.kick_vod_timestamp} ({cue.duration_sec:.0f}s)'
+            )
             _with_kick_refresh(lambda api: api.send_chat_message(broadcaster_id, msg))
         except Exception as exc:  # noqa: BLE001
             console.print(f"[yellow][warn] Chat announce failed: {exc}[/yellow]")
@@ -279,8 +332,15 @@ def watch(
     kick_start, broadcaster_id = _lookup_kick_stream_start(channel)
     publisher = LocalQueuePublisher(out, notify=True, clipboard=True)
     seen: set[str] = set()
+    failures: dict[str, int] = {}
     last_approved_end: float | None = None
     baseline_rms_db = -28.0
+    csv_path = sess / "segments.csv"
+    events_path = sess / "events.jsonl"
+    last_csv_sig: tuple[int, int] | None = None
+    last_events_sig: tuple[int, int] | None = None
+    cached_segments: list[SegmentRecord] = []
+    cached_events = []
 
     console.print(f"[cyan][*] Watching live TuckFeed session:[/cyan] {sess}")
     last_kick_poll = time.monotonic()
@@ -290,7 +350,15 @@ def watch(
                 kick_start, broadcaster_id = _lookup_kick_stream_start(channel)
                 last_kick_poll = time.monotonic()
             try:
-                segments = load_segments(sess)
+                cur_sig = (
+                    (csv_path.stat().st_size, csv_path.stat().st_mtime_ns)
+                    if csv_path.is_file()
+                    else None
+                )
+                if cur_sig != last_csv_sig:
+                    cached_segments = load_segments(sess)
+                    last_csv_sig = cur_sig
+                segments = cached_segments
             except Exception as exc:  # noqa: BLE001
                 console.print(f"[yellow][warn] Transient segments read error: {exc}[/yellow]")
                 time.sleep(poll_sec)
@@ -298,7 +366,6 @@ def watch(
             for seg in segments:
                 if seg.filename in seen:
                     continue
-                seen.add(seg.filename)
                 try:
                     last_approved_end, baseline_rms_db = _process_segment_batch(
                         seg=seg,
@@ -314,13 +381,25 @@ def watch(
                         publisher=publisher,
                         auto_agy=not triggers_only,
                     )
+                    seen.add(seg.filename)
                 except Exception as exc:  # noqa: BLE001
+                    failures[seg.filename] = failures.get(seg.filename, 0) + 1
                     console.print(f"[red][err] {seg.filename}: {exc}[/red]")
+                    if failures[seg.filename] >= 2:
+                        seen.add(seg.filename)
 
             try:
-                events = load_events(sess)
-                if any(ev.type == "stream_stop" for ev in events):
-                    remaining = [s for s in load_segments(sess) if s.filename not in seen]
+                ev_sig = (
+                    (events_path.stat().st_size, events_path.stat().st_mtime_ns)
+                    if events_path.is_file()
+                    else None
+                )
+                if ev_sig != last_events_sig:
+                    cached_events = load_events(sess)
+                    last_events_sig = ev_sig
+                if any(ev.type == "stream_stop" for ev in cached_events):
+                    final_segments = load_segments(sess)
+                    remaining = [s for s in final_segments if s.filename not in seen]
                     if not remaining:
                         console.print("[cyan][*] Stream stopped and all segments processed.[/cyan]")
                         break

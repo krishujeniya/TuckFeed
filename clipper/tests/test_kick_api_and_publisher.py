@@ -293,3 +293,66 @@ def test_publisher_escapes_markdown_cells_and_locks_queue(tmp_path: Path) -> Non
     assert "Insane \\| Clutch Play" in guide
     assert "Loud \\| Call Win" in guide
     assert len(load_queue(out_dir / "publish_queue.json")) == 1
+
+
+def test_private_json_rejects_symlinks_and_insecure_perms(tmp_path: Path) -> None:
+    from kick_clipper.kick_api import load_tokens, save_tokens
+
+    tok = tmp_path / "tokens.json"
+    save_tokens({"access_token": "tok"}, tok)
+    assert load_tokens(tok) == {"access_token": "tok"}
+
+    tok.chmod(0o644)
+    with pytest.raises(PermissionError, match="0600"):
+        load_tokens(tok)
+
+    sym = tmp_path / "sym_tokens.json"
+    sym.symlink_to(tok)
+    with pytest.raises(PermissionError, match="symlink"):
+        load_tokens(sym)
+
+
+def test_concurrent_queue_lock_preserves_all_cues_and_handles_missing_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kick_clipper.publisher import copy_to_clipboard, send_desktop_notification
+
+    out_dir = tmp_path / "conc_clips"
+    barrier = threading.Barrier(4)
+
+    def _worker(idx: int) -> None:
+        pub = LocalQueuePublisher(out_dir, notify=False, clipboard=False)
+        cue = KickClipCue(
+            clip_id=f"clip_{idx}_{idx + 10}",
+            start_sec=float(idx * 10),
+            end_sec=float(idx * 10 + 10),
+            duration_sec=10.0,
+            title=f"Play #{idx}",
+            hook_reason="Concurrent save",
+            confidence=0.9,
+            triggers=["manual_mark"],
+            kick_vod_timestamp="00:00:00",
+            kick_vod_end_timestamp="00:00:10",
+            local_mp4_path=out_dir / f"clip_{idx}.mp4",
+        )
+        barrier.wait(timeout=3.0)
+        pub.publish_cue(cue)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert len(load_queue(out_dir / "publish_queue.json")) == 4
+    with pytest.raises(LookupError):
+        mark_cue_status(out_dir, "missing_clip", CueStatus.PUBLISHED)
+
+    monkeypatch.setattr("kick_clipper.publisher.shutil.which", lambda _cmd: "/usr/bin/true")
+    monkeypatch.setattr(
+        "kick_clipper.publisher.subprocess.run",
+        lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(["x"], 5)),
+    )
+    assert copy_to_clipboard("hi") is False
+    assert send_desktop_notification("t", "b") is False

@@ -139,6 +139,9 @@ def test_judge_candidate_with_agy_invokes_cli_with_print_flag(
     assert verdict.kick_title == "Last Second Win"
     assert "--model" in recorded_cmd
     assert "gemini-4-hydrogen-medium" in recorded_cmd
+    assert "--mode" in recorded_cmd
+    assert "plan" in recorded_cmd
+    assert "--sandbox" in recorded_cmd
     assert any(arg.startswith("--print=") for arg in recorded_cmd)
     assert "--effort" not in recorded_cmd
 

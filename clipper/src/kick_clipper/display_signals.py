@@ -71,7 +71,15 @@ def _ffmpeg_env(ffmpeg_bin: str) -> dict[str, str]:
 
 
 def _escape_filter_value(val: str) -> str:
-    return val.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    return (
+        val.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace(",", "\\,")
+        .replace(";", "\\;")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
 
 
 def _normalize_pts(raw_pts: float, first_pts: float | None, base_start_sec: float) -> float:
@@ -220,6 +228,7 @@ def build_candidate_window(
     blocked_intervals: list[TimeInterval],
     baseline_rms_db: float = -28.0,
     auto_agy: bool = True,
+    min_start_sec: float | None = None,
 ) -> CandidateWindow | None:
     """Decide whether a newly closed segment warrants agy -p display evaluation."""
     if not recent_segments:
@@ -253,8 +262,12 @@ def build_candidate_window(
 
     raw_start = recent_segments[0].start_sec
     raw_end = recent_segments[-1].end_sec
+    if min_start_sec is not None:
+        raw_start = max(raw_start, min_start_sec)
     if raw_end - raw_start > KICK_MAX_CLIP_SEC:
         raw_start = max(raw_start, raw_end - KICK_MAX_CLIP_SEC)
+    if raw_end - raw_start < KICK_MIN_CLIP_SEC:
+        return None
 
     clean_slices = subtract_intervals(
         TimeInterval(start_sec=raw_start, end_sec=raw_end),
@@ -294,7 +307,10 @@ def build_candidate_window(
 def write_concat_manifest(segment_paths: list[Path], dest: Path) -> Path:
     lines = ["ffconcat version 1.0"]
     for path in segment_paths:
-        escaped = str(path.resolve()).replace("'", "'\\''")
+        resolved = str(path.resolve())
+        if "\n" in resolved or "\r" in resolved:
+            raise ValueError(f"Unsafe newline in segment path: {resolved!r}")
+        escaped = resolved.replace("'", "'\\''")
         lines.append(f"file '{escaped}'")
     dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return dest

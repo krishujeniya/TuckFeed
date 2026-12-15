@@ -285,3 +285,35 @@ def test_prepare_agy_artifacts_long_window_avoids_025_floor_and_places_threads_a
         assert cmd.index("-threads") > cmd.index("-i")
     vf_val = cmds[0][cmds[0].index("-vf") + 1]
     assert "fps=0.1786" in vf_val
+
+
+def test_build_candidate_window_trims_to_cooldown_min_start(tmp_path: Path) -> None:
+    segs = [
+        SegmentRecord(
+            filename="seg_00003.ts", path=tmp_path / "seg_00003.ts", start_sec=60.0, end_sec=80.0
+        ),
+        SegmentRecord(
+            filename="seg_00004.ts", path=tmp_path / "seg_00004.ts", start_sec=80.0, end_sec=100.0
+        ),
+        SegmentRecord(
+            filename="seg_00005.ts", path=tmp_path / "seg_00005.ts", start_sec=100.0, end_sec=120.0
+        ),
+    ]
+    sig = SegmentSignal(
+        filename="seg_00005.ts",
+        start_sec=100.0,
+        end_sec=120.0,
+        scene_cuts=4,
+        max_scd_score=20.0,
+        mean_scd_mafd=4.0,
+        peak_visual_sec=112.0,
+        peak_rms_db=-12.0,
+        mean_rms_db=-20.0,
+        peak_audio_sec=112.0,
+    )
+    win = build_candidate_window(
+        segs, sig, manual_marks=[], blocked_intervals=[], min_start_sec=100.0
+    )
+    assert win is not None
+    assert win.start_sec == 100.0
+    assert win.end_sec == 120.0
