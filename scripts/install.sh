@@ -48,10 +48,6 @@ done
 mkdir -p "${STREAMER_DIR}/assets/generated"
 chmod 700 "${STREAMER_DIR}/bin" "${PROJECT_DIR}/scripts" "${STREAMER_DIR}/assets/generated"
 chmod 700 "${STREAMER_DIR}/bin/tuckfeed" "${PROJECT_DIR}/scripts/install.sh"
-find "${STREAMER_DIR}/src" "${STREAMER_DIR}/tests" -type f -name '*.rs' -exec chmod 600 {} +
-if [[ -d "${CLIPPER_DIR}/src" ]]; then
-    find "${CLIPPER_DIR}/src" "${CLIPPER_DIR}/tests" -type f -name '*.py' -exec chmod 600 {} +
-fi
 
 echo "[*] Building TuckFeed streamer release binary..."
 (cd "${STREAMER_DIR}" && cargo build --release)

@@ -26,6 +26,15 @@ tokens.json
 .tokens.json
 app.json
 .app.json
+service.json
+brand.json
+*.stamp
+session.json
+events.jsonl
+segments.csv
+publish_queue.json
+publish_guide.md
+clipper.log
 
 # Lockfiles (preserve streamer/Cargo.lock & clipper/uv.lock)
 *.lock
