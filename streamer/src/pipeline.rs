@@ -217,6 +217,13 @@ pub fn banner_bar_cam_active(opts: &StreamOptions) -> bool {
         && opts.cam_pos == "bar"
 }
 
+pub fn banner_bar_cam_layout_enabled(opts: &StreamOptions) -> bool {
+    (opts.mode == "pipe" || opts.mode == "v4l2")
+        && opts.fit_mode == "contain"
+        && opts.use_banners
+        && opts.cam_pos == "bar"
+}
+
 pub fn cam_overlay_expr(opts: &StreamOptions, height: u32) -> String {
     let margin_x = 16;
     let bar_offset = if (opts.mode == "pipe" || opts.mode == "v4l2") && opts.fit_mode == "contain" && opts.use_banners {
@@ -303,13 +310,61 @@ pub struct FfmpegBuildInput<'a> {
     pub video_sock: Option<&'a Path>,
     pub audio_sock: Option<&'a Path>,
     pub win_pipe: Option<&'a Path>,
+    pub cam_pipe: Option<&'a Path>,
     pub session_dir: Option<&'a Path>,
+    pub banner_bot_cam_path: Option<&'a Path>,
     pub cam_slot: Option<CamBarSlot>,
     pub cam_frame_path: Option<&'a Path>,
     pub cam_capture_size: Option<&'a str>,
     pub ffmpeg_bin: &'a Path,
     pub encoder: &'a str,
     pub loglevel: &'a str,
+}
+
+fn build_fit_chain(
+    src_pad: &str,
+    tag: &str,
+    opts: &StreamOptions,
+    rw: u32,
+    rh: u32,
+    banner_idx: Option<usize>,
+    fg_fmt: &str,
+) -> String {
+    let fps = opts.fps;
+    match opts.fit_mode.as_str() {
+        "zoom" => format!(
+            "[{src_pad}]fps={fps},scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},setsar=1"
+        ),
+        "stretch" => format!("[{src_pad}]fps={fps},scale={rw}:{rh},setsar=1"),
+        "contain" => {
+            if let Some(bi) = banner_idx {
+                let bar_h = banner_bar_height(rh);
+                let game_h = rh - bar_h;
+                format!(
+                    "[{src_pad}]fps={fps},scale={rw}:{game_h}:force_original_aspect_ratio=decrease,\
+                     pad={rw}:{game_h}:(ow-iw)/2:0:color=#000000,setsar=1,format={fg_fmt}[_fg_{tag}];\
+                     [{bi}:v]format={fg_fmt},loop=loop=-1:size=1:start=0,fps={fps}[_bot_{tag}];\
+                     [_fg_{tag}][_bot_{tag}]vstack=inputs=2:shortest=1"
+                )
+            } else {
+                format!(
+                    "[{src_pad}]fps={fps},scale={rw}:{rh}:force_original_aspect_ratio=decrease,\
+                     pad={rw}:{rh}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+                )
+            }
+        }
+        _ => {
+            let bw = (rw / 4).saturating_sub((rw / 4) % 2).max(320);
+            let bh = (rh / 4).saturating_sub((rh / 4) % 2).max(180);
+            format!(
+                "[{src_pad}]fps={fps},split[_bg0_{tag}][_fg0_{tag}];\
+                 [_bg0_{tag}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},\
+                 boxblur=10:2,scale={rw}:{rh},setsar=1[_bg_{tag}];\
+                 [_fg0_{tag}]scale={rw}:{rh}:force_original_aspect_ratio=decrease,setsar=1[_fg_{tag}];\
+                 [_bg_{tag}][_fg_{tag}]overlay=(W-w)/2:(H-h)/2"
+            )
+        }
+    }
 }
 
 pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp: &FfmpegBuildInput<'_>) -> Result<Vec<String>> {
@@ -472,6 +527,7 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
     }
 
     let mut banner_bot_idx = None;
+    let mut banner_bot_cam_idx = None;
     if (opts.mode == "pipe" || opts.mode == "v4l2") && opts.fit_mode == "contain" && opts.use_banners {
         cmd.extend([
             "-i".into(),
@@ -479,16 +535,61 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         ]);
         banner_bot_idx = Some(next_idx);
         next_idx += 1;
+        if opts.privacy_shield
+            && inp.cam_pipe.is_some()
+            && banner_bar_cam_layout_enabled(opts)
+            && inp.cam_slot.is_some()
+            && let Some(bcam_path) = inp.banner_bot_cam_path
+        {
+            cmd.extend(["-i".into(), bcam_path.to_string_lossy().into_owned()]);
+            banner_bot_cam_idx = Some(next_idx);
+            next_idx += 1;
+        }
     }
 
     let mut cam_idx = None;
     let mut cam_frame_idx = None;
-    let bar_cam_slot = if banner_bar_cam_active(opts) {
+    let dynamic_cam = opts.privacy_shield && inp.cam_pipe.is_some();
+    let bar_cam_slot = if dynamic_cam {
+        if banner_bar_cam_layout_enabled(opts) && banner_bot_cam_idx.is_some() {
+            inp.cam_slot.clone()
+        } else {
+            None
+        }
+    } else if banner_bar_cam_active(opts) {
         inp.cam_slot.clone()
     } else {
         None
     };
-    if opts.enable_cam {
+
+    if let Some(cp) = inp.cam_pipe.filter(|_| opts.privacy_shield) {
+        let cam_size = if let Some(slot) = &bar_cam_slot {
+            format!("{}x{}", slot.w, slot.h)
+        } else {
+            "320x240".into()
+        };
+        cmd.extend([
+            "-use_wallclock_as_timestamps".into(),
+            "1".into(),
+            "-f".into(),
+            "rawvideo".into(),
+            "-pixel_format".into(),
+            "yuv420p".into(),
+            "-video_size".into(),
+            cam_size,
+            "-i".into(),
+            cp.to_string_lossy().into_owned(),
+        ]);
+        cam_idx = Some(next_idx);
+        next_idx += 1;
+        if bar_cam_slot.is_some()
+            && let Some(fp) = inp.cam_frame_path
+        {
+            cmd.extend(["-i".into(), fp.to_string_lossy().into_owned()]);
+            cam_frame_idx = Some(next_idx);
+            next_idx += 1;
+        }
+    } else if opts.enable_cam {
         let cap_size = inp.cam_capture_size.unwrap_or(if bar_cam_slot.is_some() {
             "640x480"
         } else {
@@ -529,52 +630,62 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
     };
 
     let mut mic_idx = None;
-    if opts.enable_mic {
-        let mic = mic_source.ok_or_else(|| TuckError::Validation("Mic enabled but no mic source provided".into()))?;
+    if let Some(mic) = mic_source {
         mic_idx = Some(next_idx);
         cmd.extend(["-f".into(), "pulse".into(), "-i".into(), mic.to_string()]);
+    } else if opts.enable_mic {
+        return Err(TuckError::Validation("Mic enabled but no mic source provided".into()));
     }
 
-    let live_chain = if opts.mode == "pipe" || opts.mode == "v4l2" {
-        let fit_chain = match opts.fit_mode.as_str() {
-            "zoom" => format!(
-                "[0:v]fps={},scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},setsar=1",
-                opts.fps
-            ),
-            "stretch" => format!("[0:v]fps={},scale={rw}:{rh},setsar=1", opts.fps),
-            "contain" => {
-                if let Some(bi) = banner_bot_idx {
-                    let bar_h = banner_bar_height(rh);
-                    let game_h = rh - bar_h;
-                    let fg_fmt = if cam_idx.is_some() { "yuv420p" } else { "nv12" };
-                    format!(
-                        "[0:v]fps={},scale={rw}:{game_h}:force_original_aspect_ratio=decrease,\
-                         pad={rw}:{game_h}:(ow-iw)/2:0:color=#000000,setsar=1,format={fg_fmt}[_fg];\
-                         [{bi}:v]format={fg_fmt},loop=loop=-1:size=1:start=0,fps={}[_bot];\
-                         [_fg][_bot]vstack=inputs=2:shortest=1",
-                        opts.fps, opts.fps
-                    )
-                } else {
-                    format!(
-                        "[0:v]fps={},scale={rw}:{rh}:force_original_aspect_ratio=decrease,\
-                         pad={rw}:{rh}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-                        opts.fps
-                    )
-                }
-            }
-            _ => {
-                let bw = (rw / 4).saturating_sub((rw / 4) % 2).max(320);
-                let bh = (rh / 4).saturating_sub((rh / 4) % 2).max(180);
+    let mut has_live_cam = false;
+    let live_chain = if dynamic_cam {
+        has_live_cam = true;
+        let ci = cam_idx.unwrap();
+        let (nocam_chain, cam_base_chain) = if opts.mode == "pipe" || opts.mode == "v4l2" {
+            let nocam_fit = build_fit_chain("_v0", "0", opts, rw, rh, banner_bot_idx, "nv12");
+            let cam_banner = if bar_cam_slot.is_some() {
+                banner_bot_cam_idx
+            } else {
+                banner_bot_idx
+            };
+            let cam_fit = build_fit_chain("_v1", "1", opts, rw, rh, cam_banner, "yuv420p");
+            (format!("{nocam_fit},format=nv12[live]"), format!("{cam_fit}[base_cam_src]"))
+        } else {
+            (
+                "[_v0]format=nv12[live]".to_string(),
+                "[_v1]format=yuv420p[base_cam_src]".to_string(),
+            )
+        };
+        let cam_overlay = if let Some(slot) = bar_cam_slot {
+            let bar_y = rh - banner_bar_height(rh) + slot.y;
+            let cam_x = slot.x;
+            if let Some(fi) = cam_frame_idx {
                 format!(
-                    "[0:v]fps={},split[_bg0][_fg0];\
-                     [_bg0]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},\
-                     boxblur=10:2,scale={rw}:{rh},setsar=1[_bg];\
-                     [_fg0]scale={rw}:{rh}:force_original_aspect_ratio=decrease,setsar=1[_fg];\
-                     [_bg][_fg]overlay=(W-w)/2:(H-h)/2",
+                    "[{ci}:v]fps={},format=yuv420p[cam];\
+                     [base_cam_src][cam]overlay={cam_x}:{bar_y}:shortest=1[base_cam];\
+                     [{fi}:v]format=rgba[cam_frm];\
+                     [base_cam][cam_frm]overlay={cam_x}:{bar_y},format=nv12[live_cam]",
+                    opts.fps
+                )
+            } else {
+                format!(
+                    "[{ci}:v]fps={},format=yuv420p[cam];\
+                     [base_cam_src][cam]overlay={cam_x}:{bar_y}:shortest=1,format=nv12[live_cam]",
                     opts.fps
                 )
             }
+        } else {
+            let pos = cam_overlay_expr(opts, rh);
+            format!(
+                "[{ci}:v]fps={},format=yuv420p[cam];\
+                 [base_cam_src][cam]overlay={pos}:shortest=1,format=nv12[live_cam]",
+                opts.fps
+            )
         };
+        format!("[0:v]split[_v0][_v1];{nocam_chain};{cam_base_chain};{cam_overlay}")
+    } else if opts.mode == "pipe" || opts.mode == "v4l2" {
+        let fg_fmt = if cam_idx.is_some() { "yuv420p" } else { "nv12" };
+        let fit_chain = build_fit_chain("0:v", "0", opts, rw, rh, banner_bot_idx, fg_fmt);
         if let Some(ci) = cam_idx {
             if let Some(slot) = bar_cam_slot {
                 let bar_y = rh - banner_bar_height(rh) + slot.y;
@@ -625,7 +736,13 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             ("2", if opts.keep_audio_on_brb { "1" } else { "0" })
         } else {
             (
-                if start_live { "0" } else { "1" },
+                if start_live && has_live_cam && opts.enable_cam {
+                    "5"
+                } else if start_live {
+                    "0"
+                } else {
+                    "1"
+                },
                 if start_live || opts.keep_audio_on_brb { "1" } else { "0" },
             )
         };
@@ -638,19 +755,25 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             )
         };
         let slates = format!("{};{};{}", slate_node(si, "slate"), slate_node(ii, "intro"), slate_node(oi, "outro"));
-        let (win_chain, select_inputs, n_inputs) = if let Some(wi) = win_idx {
-            (
-                format!(
-                    ";[{wi}:v]scale={rw}:{rh}:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
-                     pad={rw}:{rh}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=nv12,fps={}[win]",
-                    opts.fps
-                ),
-                "[live][slate][intro][outro][win]",
-                5,
+        let win_chain = if let Some(wi) = win_idx {
+            format!(
+                ";[{wi}:v]scale={rw}:{rh}:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
+                 pad={rw}:{rh}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=nv12,fps={}[win]",
+                opts.fps
             )
         } else {
-            (String::new(), "[live][slate][intro][outro]", 4)
+            String::new()
         };
+        let mut select_inputs = String::from("[live][slate][intro][outro]");
+        let mut n_inputs = 4usize;
+        if win_idx.is_some() {
+            select_inputs.push_str("[win]");
+            n_inputs += 1;
+        }
+        if has_live_cam {
+            select_inputs.push_str("[live_cam]");
+            n_inputs += 1;
+        }
         let vflt = format!(
             "{live_chain};{slates}{win_chain};{select_inputs}streamselect@privacy=inputs={n_inputs}:map={init_map},\
              zmq=b='ipc\\://{}',{v_out_op}[v]",
@@ -661,7 +784,18 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         (format!("{live_chain};[live]{v_out_op}[v]"), "1")
     };
 
-    let raw_audio = if let Some(mi) = mic_idx {
+    let init_mic_vol = if opts.enable_mic { "1" } else { "0" };
+    let raw_audio = if opts.privacy_shield {
+        if let Some(mi) = mic_idx {
+            format!(
+                "[{game_audio_ref}]volume@agame=volume=1[ag];\
+                 [{mi}:a]volume@amic=volume={init_mic_vol}[am];\
+                 [ag][am]amix=inputs=2:duration=longest:normalize=0[amixout]"
+            )
+        } else {
+            format!("[{game_audio_ref}]volume@agame=volume=1[amixout]")
+        }
+    } else if let Some(mi) = mic_idx {
         format!("[{game_audio_ref}][{mi}:a]amix=inputs=2:duration=longest:normalize=0[amixout]")
     } else {
         format!("[{game_audio_ref}]acopy[amixout]")
@@ -876,6 +1010,8 @@ pub struct PreflightResult {
     pub mic: Option<String>,
     pub encoder: String,
     pub ffmpeg_bin: PathBuf,
+    pub cam_available: bool,
+    pub banner_bot_cam_path: Option<PathBuf>,
     pub cam_slot: Option<CamBarSlot>,
     pub cam_frame_path: Option<PathBuf>,
     pub cam_capture_size: String,
@@ -962,28 +1098,37 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
         );
     }
 
+    let mut banner_bot_cam_path = None;
     let mut cam_slot = None;
     let mut cam_frame_path = None;
     if (opts.mode == "pipe" || opts.mode == "v4l2") && opts.fit_mode == "contain" && opts.use_banners {
         let brand = load_brand_config(&opts.ad_dir, opts.brand_title.as_deref(), &opts.brand_socials);
-        if banner_bar_cam_active(opts) {
-            let frame_path = crate::config::generated_assets_dir().join("cam_frame.png");
+        ensure_banner_image(&opts.banner_bot_path, &opts.resolution, &opts.ad_dir, &brand)?;
+        if banner_bar_cam_layout_enabled(opts) {
+            let gen_dir = crate::config::generated_assets_dir();
+            let bcam_path = gen_dir.join("banner_bot_cam.png");
+            let frame_path = gen_dir.join("cam_frame.png");
             let (_, slot) =
-                ensure_banner_with_cam(&opts.banner_bot_path, &frame_path, &opts.resolution, &opts.ad_dir, &brand)?;
+                ensure_banner_with_cam(&bcam_path, &frame_path, &opts.resolution, &opts.ad_dir, &brand)?;
             println!(
                 "[ok] Bottom bar: borderless brand strip + face cam ({}x{} @ {},{}) ready",
                 slot.w, slot.h, slot.x, slot.y
             );
+            banner_bot_cam_path = Some(bcam_path);
             cam_slot = Some(slot);
             cam_frame_path = Some(frame_path);
         } else {
-            ensure_banner_image(&opts.banner_bot_path, &opts.resolution, &opts.ad_dir, &brand)?;
             println!("[ok] Bottom bar: borderless brand strip ready (0px top space)");
         }
     }
 
-    let cam_capture_size = if opts.enable_cam {
+    let cam_available = if opts.enable_cam {
         validate_char_device(&opts.cam_device, dev_video_regex(), "cam-device")?;
+        true
+    } else {
+        validate_char_device(&opts.cam_device, dev_video_regex(), "cam-device").is_ok()
+    };
+    let cam_capture_size = if cam_available {
         detect_cam_capture_size(&ffmpeg_bin, &opts.cam_device, cam_slot.is_some())
     } else {
         "320x240".into()
@@ -1032,7 +1177,7 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
     let sources = if opts.mode != "pipe" || opts.enable_mic {
         list_pulse_sources(&ffmpeg_bin)?
     } else {
-        Vec::new()
+        list_pulse_sources(&ffmpeg_bin).unwrap_or_default()
     };
 
     let monitor = if opts.mode == "pipe" {
@@ -1061,8 +1206,19 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
         println!("[ok] Mic: Enabled");
         Some(m)
     } else {
-        println!("[ok] Mic: OFF");
-        None
+        let detected = match &opts.audio_mic {
+            Some(explicit) if sources.contains(explicit) => Some(explicit.clone()),
+            _ => detect_non_bt_mic(&sources).ok(),
+        };
+        println!(
+            "[ok] Mic: {}",
+            if detected.is_some() {
+                "OFF (press [v] in terminal to toggle)"
+            } else {
+                "Unavailable (no mic detected)"
+            }
+        );
+        detected
     };
 
     println!("[ok] Encoder: {encoder}");
@@ -1074,8 +1230,10 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
             } else {
                 format!("ON (pos={}, capture {cam_capture_size})", opts.cam_pos)
             }
+        } else if cam_available {
+            format!("OFF (ready on {}, press [c] in terminal to toggle)", opts.cam_device.display())
         } else {
-            "OFF".into()
+            "Unavailable (no camera device)".into()
         }
     );
     if opts.hide_on_switch {
@@ -1088,6 +1246,8 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
         mic,
         encoder,
         ffmpeg_bin,
+        cam_available,
+        banner_bot_cam_path,
         cam_slot,
         cam_frame_path,
         cam_capture_size,
@@ -1251,7 +1411,9 @@ mod tests {
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                cam_pipe: None,
                 session_dir: None,
+                banner_bot_cam_path: None,
                 cam_slot: None,
                 cam_frame_path: None,
                 cam_capture_size: None,
@@ -1265,7 +1427,7 @@ mod tests {
         assert!(!joined.contains("x11grab"));
         assert!(joined.contains("streamselect@privacy=inputs=5:map=2"));
         assert!(joined.contains("flags=fast_bilinear:force_original_aspect_ratio=decrease"));
-        assert!(joined.contains("[0:a][7:a]amix=inputs=2:duration=longest:normalize=0[amixout]"));
+        assert!(joined.contains("[0:a]volume@agame=volume=1[ag];[7:a]volume@amic=volume=1[am];[ag][am]amix=inputs=2:duration=longest:normalize=0[amixout]"));
         assert!(joined.contains("[6:v]format=yuv420p[cam];[base][cam]overlay=W-w-16:16:shortest=1,format=nv12[live]"));
 
         // Local session recording adds crash-safe MPEG-TS segment tee branch alongside Kick RTMPS
@@ -1279,7 +1441,9 @@ mod tests {
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                cam_pipe: None,
                 session_dir: Some(Path::new("/tmp/tuckfeed_sess_1")),
+                banner_bot_cam_path: None,
                 cam_slot: None,
                 cam_frame_path: None,
                 cam_capture_size: None,
@@ -1312,7 +1476,9 @@ mod tests {
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                cam_pipe: None,
                 session_dir: None,
+                banner_bot_cam_path: None,
                 cam_slot: None,
                 cam_frame_path: None,
                 cam_capture_size: None,
@@ -1340,7 +1506,9 @@ mod tests {
                     video_sock: Some(Path::new("/tmp/v")),
                     audio_sock: Some(Path::new("/tmp/a")),
                     win_pipe: None,
+                    cam_pipe: None,
                     session_dir: None,
+                    banner_bot_cam_path: None,
                     cam_slot: None,
                     cam_frame_path: None,
                     cam_capture_size: None,
@@ -1393,7 +1561,9 @@ mod tests {
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                cam_pipe: Some(Path::new("/run/user/1000/cam.yuv")),
                 session_dir: None,
+                banner_bot_cam_path: Some(Path::new("/tmp/banner_bot_cam.png")),
                 cam_slot: Some(slot),
                 cam_frame_path: Some(Path::new("/tmp/cam_frame.png")),
                 cam_capture_size: Some("640x480"),
@@ -1404,10 +1574,10 @@ mod tests {
         )
         .unwrap();
         let joined = cmd.join(" ");
-        assert!(joined.contains("-video_size 640x480"));
-        assert!(joined.contains("scale=288:162:force_original_aspect_ratio=increase,crop=288:162"));
+        assert!(joined.contains("streamselect@privacy=inputs=6:map=2"));
+        assert!(joined.contains("-video_size 288x162 -i /run/user/1000/cam.yuv"));
         assert!(joined.contains("overlay=1130:902:shortest=1[base_cam]"));
-        assert!(joined.contains("[base_cam][cam_frm]overlay=1130:902,format=nv12[live]"));
+        assert!(joined.contains("[base_cam][cam_frm]overlay=1130:902,format=nv12[live_cam]"));
 
         // Non-contain fit mode falls back cleanly to corner overlay instead of bar slot.
         opts.fit_mode = "blur".into();
@@ -1421,7 +1591,9 @@ mod tests {
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
+                cam_pipe: None,
                 session_dir: None,
+                banner_bot_cam_path: None,
                 cam_slot: None,
                 cam_frame_path: None,
                 cam_capture_size: Some("320x240"),

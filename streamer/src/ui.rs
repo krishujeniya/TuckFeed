@@ -1,12 +1,12 @@
 use crate::config::{
     ALLOWED_ENCODERS, ALLOWED_FIT_MODES, ALLOWED_RESOLUTIONS, DEFAULT_CA_FILE, DEFAULT_CAM_DEVICE,
     DEFAULT_SEGMENT_SEC, DEFAULT_VAAPI_DEVICE, Result, SCENE_COMING_SOON, SCENE_INTRO, SCENE_LIVE,
-    SCENE_OUTRO, SCENE_WINDOW, SelectableWindow, StreamOptions, StreamTarget, TuckError,
-    config_dir, default_ad_dir, default_clip_sessions_dir, display_regex,
+    SCENE_LIVE_CAM, SCENE_OUTRO, SCENE_WINDOW, SelectableWindow, StreamOptions, StreamTarget,
+    TuckError, config_dir, default_ad_dir, default_clip_sessions_dir, display_regex,
     format_utc_iso_and_stamp, generated_assets_dir, load_stream_targets, prepare_session_dir,
     redact_secrets, resolve_default_config_path, resolve_kick_clipper_bin, scene_label,
 };
-use crate::feeder::WindowPipeFeeder;
+use crate::feeder::{CamFeedConfig, CamPipeFeeder, WindowPipeFeeder};
 use crate::pipeline::{
     FfmpegBuildInput, InstanceLock, PreflightResult, apply_pdeathsig_pre_exec,
     build_ffmpeg_command, build_ffmpeg_env, build_scrcpy_command, default_bitrate_kbps,
@@ -110,7 +110,7 @@ impl KeyListener {
                         break;
                     }
                     let c = (ch as char).to_ascii_lowercase();
-                    if matches!(c, '1'..='9' | 'r' | 'q') {
+                    if matches!(c, '1'..='9' | 'c' | 'a' | 'v' | 'x' | 'm' | 'r' | 'q') {
                         on_key(c);
                     }
                 }
@@ -153,18 +153,59 @@ impl Drop for KeyListener {
     }
 }
 
-pub fn render_dashboard(
-    resolution: &str,
-    fps: u32,
-    active_scene: i16,
-    wanted_slot: u8,
-    windows: &[SelectableWindow],
-    status_reason: &str,
-    phase: &str,
-) -> String {
-    let badge = match active_scene {
+#[derive(Debug, Clone, Copy)]
+pub struct LiveToggles {
+    pub cam: Option<bool>,
+    pub audio: bool,
+    pub mic: Option<bool>,
+    pub auto_clip: Option<bool>,
+}
+
+impl Default for LiveToggles {
+    fn default() -> Self {
+        Self {
+            cam: Some(false),
+            audio: true,
+            mic: Some(false),
+            auto_clip: Some(false),
+        }
+    }
+}
+
+fn toggle_label(val: Option<bool>) -> &'static str {
+    match val {
+        Some(true) => "ON",
+        Some(false) => "OFF",
+        None => "N/A",
+    }
+}
+
+pub struct DashboardState<'a> {
+    pub resolution: &'a str,
+    pub fps: u32,
+    pub active_scene: i16,
+    pub wanted_slot: u8,
+    pub windows: &'a [SelectableWindow],
+    pub status_reason: &'a str,
+    pub phase: &'a str,
+    pub toggles: &'a LiveToggles,
+}
+
+pub fn render_dashboard(state: &DashboardState<'_>) -> String {
+    let DashboardState {
+        resolution,
+        fps,
+        active_scene,
+        wanted_slot,
+        windows,
+        status_reason,
+        phase,
+        toggles,
+    } = state;
+    let badge = match *active_scene {
         x if x == i16::from(SCENE_INTRO) => "INTRO",
         x if x == i16::from(SCENE_LIVE) => "LIVE: Mobile Screen",
+        x if x == i16::from(SCENE_LIVE_CAM) => "LIVE: Mobile + Cam",
         x if x == i16::from(SCENE_COMING_SOON) => "COMING SOON",
         x if x == i16::from(SCENE_OUTRO) => "OUTRO",
         x if x == i16::from(SCENE_WINDOW) => "LIVE: Desktop App",
@@ -173,27 +214,37 @@ pub fn render_dashboard(
 
     let mut lines = vec![
         format!("TuckFeed  |  {phase}  |  {resolution}@{fps}  |  Output: {badge}"),
-        "-".repeat(68),
+        "-".repeat(76),
         format!(
             "  {} [1] Coming Soon        (Privacy Screen)",
-            if wanted_slot == 1 { '*' } else { ' ' }
+            if *wanted_slot == 1 { '*' } else { ' ' }
         ),
         format!(
             "  {} [2] Mobile Screen",
-            if wanted_slot == 2 { '*' } else { ' ' }
+            if *wanted_slot == 2 { '*' } else { ' ' }
         ),
     ];
     for (idx, win) in windows.iter().take(7).enumerate() {
         let slot = (idx + 3) as u8;
-        let mark = if wanted_slot == slot { '*' } else { ' ' };
+        let mark = if *wanted_slot == slot { '*' } else { ' ' };
         lines.push(format!("  {mark} [{slot}] {}", win.label));
     }
     if windows.is_empty() {
         lines.push("    [-] No other open app windows".into());
     }
-    lines.push("-".repeat(68));
-    lines.push(format!("  State: {status_reason}"));
-    lines.push("  Keys : [1-9] Select Screen   [m] Mark Clip   [r] Refresh List   [q] Outro & Stop".into());
+    lines.push("-".repeat(76));
+    lines.push(format!("  State  : {status_reason}"));
+    lines.push(format!(
+        "  Toggles: [c] Cam: {:<3}  [a] Audio: {:<3}  [v] Mic: {:<3}  [x] Auto-Clip: {}",
+        toggle_label(toggles.cam),
+        if toggles.audio { "ON" } else { "OFF" },
+        toggle_label(toggles.mic),
+        toggle_label(toggles.auto_clip),
+    ));
+    lines.push(
+        "  Keys   : [1-9] Screen  [c] Cam  [a] Audio  [v] Mic  [x] Auto-Clip  [m] Mark  [r] Refresh  [q] Stop"
+            .into(),
+    );
     format!("{}\n", lines.join("\n"))
 }
 
@@ -319,6 +370,130 @@ fn draw_dashboard(text: &str, use_ansi: bool) {
     let _ = out.flush();
 }
 
+pub struct AutoClipManager {
+    session_dir: PathBuf,
+    child: Mutex<Option<Child>>,
+    ever_used: AtomicBool,
+}
+
+impl AutoClipManager {
+    pub fn new(session_dir: PathBuf) -> Self {
+        Self {
+            session_dir,
+            child: Mutex::new(None),
+            ever_used: AtomicBool::new(false),
+        }
+    }
+
+    pub fn mark_used(&self) {
+        self.ever_used.store(true, Ordering::Release);
+    }
+
+    pub fn is_available() -> bool {
+        resolve_kick_clipper_bin().is_some()
+    }
+
+    pub fn set_enabled(&self, enable: bool) -> std::result::Result<bool, String> {
+        let mut guard = self.child.lock().map_err(|_| "Auto-clipper lock error".to_string())?;
+        if enable {
+            if let Some(ch) = guard.as_mut()
+                && matches!(ch.try_wait(), Ok(None))
+            {
+                self.ever_used.store(true, Ordering::Release);
+                return Ok(true);
+            }
+            let Some(clip_bin) = resolve_kick_clipper_bin() else {
+                return Err("kick-clipper binary not found in PATH".into());
+            };
+            let log_path = self.session_dir.join("clipper.log");
+            let log_file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .map_err(|e| format!("Failed opening {}: {e}", log_path.display()))?;
+            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+            let err_file = log_file
+                .try_clone()
+                .map_err(|e| format!("Failed cloning log fd: {e}"))?;
+            let mut clip_cmd = Command::new(&clip_bin);
+            clip_cmd
+                .args(["watch", "--session-dir"])
+                .arg(&self.session_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(err_file));
+            unsafe {
+                apply_pdeathsig_pre_exec(&mut clip_cmd);
+            }
+            let child = clip_cmd
+                .spawn()
+                .map_err(|e| format!("Failed starting kick-clipper: {e}"))?;
+            *guard = Some(child);
+            self.ever_used.store(true, Ordering::Release);
+            Ok(true)
+        } else {
+            if let Some(mut child) = guard.take() {
+                terminate_child(&mut child, "kick-clipper");
+            }
+            Ok(false)
+        }
+    }
+
+    pub fn prune_idle_segments(&self, keep_recent: usize) {
+        if let Ok(mut guard) = self.child.lock()
+            && guard.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(&self.session_dir) else {
+            return;
+        };
+        let mut segs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("seg_") && n.ends_with(".ts"))
+            })
+            .collect();
+        if segs.len() <= keep_recent {
+            return;
+        }
+        segs.sort();
+        let drop_n = segs.len() - keep_recent;
+        for old in segs.into_iter().take(drop_n) {
+            let _ = fs::remove_file(old);
+        }
+    }
+
+    pub fn finish_and_cleanup(&self, keep_session: bool) {
+        let child_opt = self.child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut clip_child) = child_opt {
+            if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
+                terminate_child(&mut clip_child, "kick-clipper");
+            } else {
+                println!("[*] Finishing final agy auto-clip pass...");
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < deadline {
+                    if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
+                        || !matches!(clip_child.try_wait(), Ok(None))
+                    {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+                if matches!(clip_child.try_wait(), Ok(None)) {
+                    terminate_child(&mut clip_child, "kick-clipper");
+                }
+            }
+        }
+        if !keep_session && !self.ever_used.load(Ordering::Acquire) {
+            let _ = fs::remove_dir_all(&self.session_dir);
+        }
+    }
+}
+
 pub struct GuardLoopContext<'a> {
     pub opts: &'a StreamOptions,
     pub scrcpy_pid: Option<u32>,
@@ -326,6 +501,11 @@ pub struct GuardLoopContext<'a> {
     pub ctrl: &'a dyn SceneController,
     pub inspector: &'a dyn WindowInspector,
     pub feeder: Option<&'a WindowPipeFeeder>,
+    pub cam_feeder: Option<&'a CamPipeFeeder>,
+    pub cam_available: bool,
+    pub mic_available: bool,
+    pub auto_clip_mgr: Option<&'a AutoClipManager>,
+    pub initial_auto_clip: bool,
     pub key_rx: &'a mpsc::Receiver<char>,
     pub stopping: &'a AtomicBool,
     pub quit_requested: &'a AtomicBool,
@@ -343,6 +523,11 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         ctrl,
         inspector,
         feeder,
+        cam_feeder,
+        cam_available,
+        mic_available,
+        auto_clip_mgr,
+        initial_auto_clip,
         key_rx,
         stopping,
         quit_requested,
@@ -353,8 +538,14 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
     } = ctx;
     let use_ansi = io::stdout().is_terminal();
     let start_live = (opts.mode == "pipe" || opts.mode == "v4l2") && (!opts.hide_on_switch || opts.no_preview);
+    let mut cam_enabled = opts.enable_cam && cam_available && cam_feeder.is_some();
+    let mut game_audio_on = true;
+    let mut mic_on = opts.enable_mic && mic_available;
+    let mut auto_clip_on = initial_auto_clip;
     let ready_scene = if opts.intro_sec > 0.0 {
         SCENE_INTRO
+    } else if start_live && cam_enabled {
+        SCENE_LIVE_CAM
     } else if start_live {
         SCENE_LIVE
     } else {
@@ -365,6 +556,10 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
     } else {
         start_live || opts.keep_audio_on_brb
     };
+
+    if let Some(cf) = cam_feeder {
+        cf.set_enabled(cam_enabled && ready_scene == SCENE_LIVE_CAM);
+    }
 
     let mut handshake_ok = false;
     while !stopping.load(Ordering::Relaxed)
@@ -392,21 +587,35 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
     let init_snap = inspector.snapshot(None);
     let mut known_terminals: HashSet<u32> = init_snap.terminal_windows.into_iter().collect();
     let mut terminal_latched = false;
+    let auto_clip_supported = auto_clip_mgr.is_some() && (auto_clip_on || AutoClipManager::is_available());
+
+    let current_toggles = |cam_on: bool, aud_on: bool, m_on: bool, clip_on: bool| LiveToggles {
+        cam: if cam_available && cam_feeder.is_some() {
+            Some(cam_on)
+        } else {
+            None
+        },
+        audio: aud_on,
+        mic: if mic_available { Some(m_on) } else { None },
+        auto_clip: if auto_clip_supported { Some(clip_on) } else { None },
+    };
 
     if handshake_ok
         && opts.intro_sec > 0.0
         && !quit_requested.load(Ordering::Relaxed)
         && !stopping.load(Ordering::Relaxed)
     {
-        let view = render_dashboard(
-            &opts.resolution,
-            opts.fps,
-            i16::from(SCENE_INTRO),
+        let toggles = current_toggles(cam_enabled, game_audio_on, mic_on, auto_clip_on);
+        let view = render_dashboard(&DashboardState {
+            resolution: &opts.resolution,
+            fps: opts.fps,
+            active_scene: i16::from(SCENE_INTRO),
             wanted_slot,
-            &windows,
-            &format!("Auto Intro ({}s)", opts.intro_sec),
-            "INTRO",
-        );
+            windows: &windows,
+            status_reason: &format!("Auto Intro ({}s)", opts.intro_sec),
+            phase: "INTRO",
+            toggles: &toggles,
+        });
         draw_dashboard(&view, use_ansi);
         let intro_end = Instant::now() + Duration::from_secs_f64(opts.intro_sec);
         while Instant::now() < intro_end
@@ -423,7 +632,9 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
     }
 
     let mut current_scene: i16 = if handshake_ok { i16::from(ready_scene) } else { -1 };
+    let mut last_audio_on = ready_audio;
     let mut last_refresh = Instant::now();
+    let mut last_prune = Instant::now();
     let mut mark_flash: Option<(String, Instant)> = None;
 
     while !stopping.load(Ordering::Relaxed)
@@ -438,8 +649,69 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         while let Ok(key) = key_rx.try_recv() {
             match key {
                 'r' => refresh_requested = true,
+                'c' => {
+                    if cam_available && cam_feeder.is_some() {
+                        cam_enabled = !cam_enabled;
+                        mark_flash = Some((
+                            format!("Camera {}", if cam_enabled { "ON" } else { "OFF" }),
+                            Instant::now() + Duration::from_secs(2),
+                        ));
+                    } else {
+                        mark_flash = Some((
+                            "No camera device ready".into(),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                    }
+                }
+                'a' => {
+                    game_audio_on = !game_audio_on;
+                    let _ = ctrl.set_game_audio(game_audio_on);
+                    mark_flash = Some((
+                        format!("Stream Audio {}", if game_audio_on { "ON" } else { "MUTED" }),
+                        Instant::now() + Duration::from_secs(2),
+                    ));
+                }
+                'v' => {
+                    if mic_available {
+                        mic_on = !mic_on;
+                        let _ = ctrl.set_mic_audio(mic_on);
+                        mark_flash = Some((
+                            format!("Mic {}", if mic_on { "ON" } else { "MUTED" }),
+                            Instant::now() + Duration::from_secs(2),
+                        ));
+                    } else {
+                        mark_flash = Some((
+                            "No microphone detected".into(),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                    }
+                }
+                'x' => {
+                    if let Some(mgr) = auto_clip_mgr {
+                        match mgr.set_enabled(!auto_clip_on) {
+                            Ok(state) => {
+                                auto_clip_on = state;
+                                mark_flash = Some((
+                                    format!("Auto-Clipper {}", if state { "ON (agy)" } else { "OFF" }),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                            }
+                            Err(msg) => {
+                                mark_flash = Some((msg, Instant::now() + Duration::from_secs(3)));
+                            }
+                        }
+                    } else {
+                        mark_flash = Some((
+                            "Session recording unavailable".into(),
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                    }
+                }
                 'm' => {
                     if let Some(lg) = session_logger {
+                        if let Some(mgr) = auto_clip_mgr {
+                            mgr.mark_used();
+                        }
                         let off = lg.log_mark(current_scene, "manual_hotkey");
                         mark_flash = Some((
                             format!("Highlight marked at {}", format_hms(off)),
@@ -447,7 +719,7 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
                         ));
                     } else {
                         mark_flash = Some((
-                            "Pass --record-session to enable highlight markers".into(),
+                            "Session recording unavailable".into(),
                             Instant::now() + Duration::from_secs(3),
                         ));
                     }
@@ -483,6 +755,13 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
                     }
         }
 
+        if !opts.record_session && !auto_clip_on && last_prune.elapsed() >= Duration::from_secs(30) {
+            if let Some(mgr) = auto_clip_mgr {
+                mgr.prune_idle_segments(15);
+            }
+            last_prune = Instant::now();
+        }
+
         let snap = inspector.snapshot(selected_wid);
         let cur_terms: HashSet<u32> = snap.terminal_windows.iter().copied().collect();
         if cur_terms.difference(&known_terminals).next().is_some() {
@@ -493,7 +772,7 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
             terminal_latched = false;
         }
 
-        let (target_scene, mut reason, audio_on) = if wanted_slot == 2 && scrcpy_exited.load(Ordering::Relaxed) {
+        let (mut target_scene, mut reason, audio_on) = if wanted_slot == 2 && scrcpy_exited.load(Ordering::Relaxed) {
             (SCENE_COMING_SOON, "Mobile connection closed".to_string(), false)
         } else {
             let (sc, rsn, aud) = evaluate_scene_policy(&ScenePolicyInput {
@@ -510,14 +789,24 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
             (sc, rsn.to_string(), aud)
         };
 
+        if target_scene == SCENE_LIVE && cam_enabled && cam_feeder.is_some() {
+            target_scene = SCENE_LIVE_CAM;
+        }
+
+        if let Some(cf) = cam_feeder {
+            cf.set_enabled(cam_enabled && target_scene == SCENE_LIVE_CAM);
+        }
+
         if let Some(fd) = feeder {
             fd.set_target(if target_scene == SCENE_WINDOW { selected_wid } else { None });
         }
 
-        if i16::from(target_scene) != current_scene
-            && ctrl.set_scene(target_scene, audio_on || opts.keep_audio_on_brb)
+        let scene_audio_on = audio_on || opts.keep_audio_on_brb;
+        if (i16::from(target_scene) != current_scene || scene_audio_on != last_audio_on)
+            && ctrl.set_scene(target_scene, scene_audio_on)
         {
             current_scene = i16::from(target_scene);
+            last_audio_on = scene_audio_on;
             if let Some(lg) = session_logger {
                 lg.log_scene(target_scene);
             }
@@ -536,15 +825,17 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
                 reason = last.clone();
             }
 
-        let view = render_dashboard(
-            &opts.resolution,
-            opts.fps,
-            current_scene,
+        let toggles = current_toggles(cam_enabled, game_audio_on, mic_on, auto_clip_on);
+        let view = render_dashboard(&DashboardState {
+            resolution: &opts.resolution,
+            fps: opts.fps,
+            active_scene: current_scene,
             wanted_slot,
-            &windows,
-            &reason,
-            "LIVE",
-        );
+            windows: &windows,
+            status_reason: &reason,
+            phase: "LIVE",
+            toggles: &toggles,
+        });
         if view != last_render {
             draw_dashboard(&view, use_ansi);
             last_render = view;
@@ -553,6 +844,9 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         thread::sleep(Duration::from_millis(50));
     }
 
+    if let Some(cf) = cam_feeder {
+        cf.set_enabled(false);
+    }
     if let Some(fd) = feeder {
         fd.set_target(None);
     }
@@ -562,15 +856,17 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
     {
         if opts.outro_sec > 0.0 {
-            let view = render_dashboard(
-                &opts.resolution,
-                opts.fps,
-                i16::from(SCENE_OUTRO),
-                1,
-                &[],
-                &format!("Auto Outro ({}s) — press 'q' again to skip", opts.outro_sec),
-                "OUTRO",
-            );
+            let toggles = current_toggles(false, game_audio_on, mic_on, auto_clip_on);
+            let view = render_dashboard(&DashboardState {
+                resolution: &opts.resolution,
+                fps: opts.fps,
+                active_scene: i16::from(SCENE_OUTRO),
+                wanted_slot: 1,
+                windows: &[],
+                status_reason: &format!("Auto Outro ({}s) — press 'q' again to skip", opts.outro_sec),
+                phase: "OUTRO",
+                toggles: &toggles,
+            });
             draw_dashboard(&view, use_ansi);
             let outro_end = Instant::now() + Duration::from_secs_f64(opts.outro_sec);
             let mut outro_applied = false;
@@ -668,6 +964,14 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         None
     };
 
+    let cam_pipe = if opts.privacy_shield && preflight.cam_available {
+        let p = temp.path().join("cam.yuv");
+        make_fifo(&p)?;
+        Some(p)
+    } else {
+        None
+    };
+
     let video_sock = if opts.privacy_shield {
         Some(temp.path().join("video.sock"))
     } else {
@@ -739,14 +1043,46 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         None
     };
 
-    let session_logger = if opts.record_session {
+    let cam_feeder = if let Some(cp) = cam_pipe.clone() {
+        let (cw, ch) = if let Some(slot) = &preflight.cam_slot {
+            (slot.w, slot.h)
+        } else {
+            (320, 240)
+        };
+        Some(Arc::new(CamPipeFeeder::start(CamFeedConfig {
+            pipe_path: cp,
+            cam_device: opts.cam_device.to_string_lossy().into_owned(),
+            cap_size: preflight.cam_capture_size.clone(),
+            out_w: cw,
+            out_h: ch,
+            ff_env: ff_env.clone(),
+            stopping: Arc::clone(&stopping),
+            on_cam_lost: None,
+        })))
+    } else {
+        None
+    };
+
+    let create_session = opts.record_session || opts.privacy_shield;
+    let session_logger = if create_session {
         let base_dir = opts.clip_dir.clone().unwrap_or_else(default_clip_sessions_dir);
         let lg = Arc::new(SessionLogger::create(&base_dir, opts, targets)?);
-        println!("[ok] Recording live clip session: {}", lg.dir().display());
+        if opts.record_session {
+            println!("[ok] Recording live clip session: {}", lg.dir().display());
+        }
         Some(lg)
     } else {
         None
     };
+
+    let auto_clip_mgr = session_logger
+        .as_ref()
+        .map(|lg| Arc::new(AutoClipManager::new(lg.dir().to_path_buf())));
+    if opts.record_session
+        && let Some(mgr) = &auto_clip_mgr
+    {
+        mgr.mark_used();
+    }
 
     let ff_cmd = build_ffmpeg_command(
         opts,
@@ -758,7 +1094,9 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             video_sock: video_sock.as_deref(),
             audio_sock: audio_sock.as_deref(),
             win_pipe: win_pipe.as_deref(),
+            cam_pipe: cam_pipe.as_deref(),
             session_dir: session_logger.as_deref().map(SessionLogger::dir),
+            banner_bot_cam_path: preflight.banner_bot_cam_path.as_deref(),
             cam_slot: preflight.cam_slot.clone(),
             cam_frame_path: preflight.cam_frame_path.as_deref(),
             cam_capture_size: Some(&preflight.cam_capture_size),
@@ -782,40 +1120,22 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         .spawn()
         .map_err(|e| TuckError::Validation(format!("Failed to start ffmpeg: {e}")))?;
 
-    let mut auto_clip_child: Option<Child> = None;
+    let mut initial_auto_clip = false;
     if opts.auto_clip
-        && let Some(lg) = &session_logger
+        && let Some(mgr) = &auto_clip_mgr
     {
-        if let Some(clip_bin) = resolve_kick_clipper_bin() {
-            let log_path = lg.dir().join("clipper.log");
-            let log_file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", log_path.display())))?;
-            let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
-            let err_file = log_file
-                .try_clone()
-                .map_err(|e| TuckError::Runtime(format!("Failed cloning log fd: {e}")))?;
-            let mut clip_cmd = Command::new(&clip_bin);
-            clip_cmd
-                .args(["watch", "--session-dir"])
-                .arg(lg.dir())
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log_file))
-                .stderr(Stdio::from(err_file));
-            unsafe {
-                apply_pdeathsig_pre_exec(&mut clip_cmd);
-            }
-            match clip_cmd.spawn() {
-                Ok(child) => {
-                    println!("[ok] Auto-clipper active via agy CLI (log: {})", log_path.display());
-                    auto_clip_child = Some(child);
+        match mgr.set_enabled(true) {
+            Ok(true) => {
+                initial_auto_clip = true;
+                if let Some(lg) = &session_logger {
+                    println!(
+                        "[ok] Auto-clipper active via agy CLI (log: {})",
+                        lg.dir().join("clipper.log").display()
+                    );
                 }
-                Err(e) => eprintln!("[warn] Failed starting kick-clipper watch: {e}"),
             }
-        } else {
-            eprintln!("[warn] --auto-clip requested, but 'kick-clipper' binary was not found in PATH.");
+            Ok(false) => {}
+            Err(e) => eprintln!("[warn] --auto-clip requested, but failed: {e}"),
         }
     }
 
@@ -862,6 +1182,10 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         let se_c = Arc::clone(&scrcpy_exited);
         let errs_c = Arc::clone(&status_errors);
         let feeder_c = feeder.clone();
+        let cam_feeder_c = cam_feeder.clone();
+        let cam_avail = preflight.cam_available;
+        let mic_avail = preflight.mic.is_some();
+        let clip_mgr_c = auto_clip_mgr.clone();
         let lg_guard = session_logger.clone();
         Some(thread::spawn(move || {
             for _ in 0..120 {
@@ -890,6 +1214,11 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
                 ctrl: &ctrl,
                 inspector: &x11,
                 feeder: feeder_c.as_deref(),
+                cam_feeder: cam_feeder_c.as_deref(),
+                cam_available: cam_avail,
+                mic_available: mic_avail,
+                auto_clip_mgr: clip_mgr_c.as_deref(),
+                initial_auto_clip,
                 key_rx: &key_rx,
                 stopping: &st_c,
                 quit_requested: &qr_c,
@@ -962,6 +1291,10 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
 
     stopping.store(true, Ordering::Release);
     key_listener.stop();
+    if let Some(cf) = cam_feeder
+        && let Ok(mut own) = Arc::try_unwrap(cf) {
+            own.stop();
+        }
     if let Some(fd) = feeder
         && let Ok(mut own) = Arc::try_unwrap(fd) {
             own.stop();
@@ -979,24 +1312,8 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     if let Some(lg) = &session_logger {
         lg.log_stop();
     }
-    if let Some(mut clip_child) = auto_clip_child {
-        if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
-            terminate_child(&mut clip_child, "kick-clipper");
-        } else {
-            println!("[*] Finishing final agy auto-clip pass...");
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline {
-                if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
-                    || !matches!(clip_child.try_wait(), Ok(None))
-                {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(150));
-            }
-            if matches!(clip_child.try_wait(), Ok(None)) {
-                terminate_child(&mut clip_child, "kick-clipper");
-            }
-        }
+    if let Some(mgr) = auto_clip_mgr {
+        mgr.finish_and_cleanup(opts.record_session || opts.auto_clip || opts.clip_dir.is_some());
     }
 
     if quit_requested.load(Ordering::Relaxed) && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
@@ -1067,93 +1384,93 @@ impl CamPosArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "tuckfeed", about = "TuckFeed: lightweight Linux scrcpy & desktop Kick/YouTube streamer with automatic terminal privacy curtain.")]
+#[command(name = "tuckfeed", about = "TuckFeed: lightweight Linux scrcpy & desktop Kick/YouTube streamer with live terminal controls.")]
 pub struct CliArgs {
-    #[arg(long)]
+    #[arg(short = 'i', long, help = "Run Kick/YouTube setup wizard")]
     init: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     config: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(short = 'c', long, help = "Run pre-flight system, device & stream checks")]
     check: bool,
-    #[arg(long, value_enum, default_value_t = ModeArg::Pipe)]
+    #[arg(long, hide = true, value_enum, default_value_t = ModeArg::Pipe)]
     mode: ModeArg,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     v4l2_device: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     no_preview: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     windowed: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     no_scrcpy: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     keep_live: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     hide_on_switch: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     no_privacy_shield: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     coming_soon: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     intro: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     outro: Option<PathBuf>,
-    #[arg(long, default_value_t = 4.0)]
+    #[arg(long, hide = true, default_value_t = 4.0)]
     intro_sec: f64,
-    #[arg(long, default_value_t = 5.0)]
+    #[arg(long, hide = true, default_value_t = 5.0)]
     outro_sec: f64,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     ad_dir: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     no_banners: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     keep_audio_on_brb: bool,
-    #[arg(long, default_value = "auto")]
+    #[arg(long, hide = true, default_value = "auto")]
     resolution: String,
-    #[arg(long, value_enum, default_value_t = FitArg::Contain)]
+    #[arg(long, hide = true, value_enum, default_value_t = FitArg::Contain)]
     fit: FitArg,
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, hide = true, default_value_t = 60)]
     fps: u32,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     bitrate: Option<u32>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     mic: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     mic_source: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     audio_monitor: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     cam: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     cam_device: Option<PathBuf>,
-    #[arg(long, value_enum, default_value_t = CamPosArg::Bar)]
+    #[arg(long, hide = true, value_enum, default_value_t = CamPosArg::Bar)]
     cam_pos: CamPosArg,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     adb_serial: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     display: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     vaapi_device: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     ca_file: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     allow_host: Vec<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     allow_insecure_rtmp: bool,
-    #[arg(long, default_value = "auto")]
+    #[arg(long, hide = true, default_value = "auto")]
     encoder: String,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     title: Option<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     social: Vec<String>,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     yes: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     record_session: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     auto_clip: bool,
-    #[arg(long)]
+    #[arg(long, hide = true)]
     clip_dir: Option<PathBuf>,
-    #[arg(long, default_value_t = DEFAULT_SEGMENT_SEC)]
+    #[arg(long, hide = true, default_value_t = DEFAULT_SEGMENT_SEC)]
     segment_sec: u32,
 }
 
@@ -1362,16 +1679,7 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         return Err(TuckError::Validation(format!("Invalid fit mode: {fit_s}")));
     }
 
-    let use_bar_cam = args.cam
-        && args.cam_pos.as_str() == "bar"
-        && !args.no_banners
-        && fit_s == "contain"
-        && (mode_s == "pipe" || mode_s == "v4l2");
-    let banner_bot_path = if use_bar_cam {
-        gen_dir.join("banner_bot_cam.png")
-    } else {
-        gen_dir.join("banner_bot.png")
-    };
+    let banner_bot_path = gen_dir.join("banner_bot.png");
 
     let opts = StreamOptions {
         config_path: args.config.unwrap_or_else(resolve_default_config_path),
@@ -1436,7 +1744,20 @@ mod tests {
 
     struct MockCtrl {
         calls: Mutex<Vec<(u8, bool)>>,
+        game_audio: Mutex<Vec<bool>>,
+        mic_audio: Mutex<Vec<bool>>,
         fail_first: AtomicBool,
+    }
+
+    impl MockCtrl {
+        fn new(fail_first: bool) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                game_audio: Mutex::new(Vec::new()),
+                mic_audio: Mutex::new(Vec::new()),
+                fail_first: AtomicBool::new(fail_first),
+            }
+        }
     }
 
     impl SceneController for MockCtrl {
@@ -1445,6 +1766,16 @@ mod tests {
                 return false;
             }
             self.calls.lock().unwrap().push((scene_idx, audio_on));
+            true
+        }
+
+        fn set_game_audio(&self, on: bool) -> bool {
+            self.game_audio.lock().unwrap().push(on);
+            true
+        }
+
+        fn set_mic_audio(&self, on: bool) -> bool {
+            self.mic_audio.lock().unwrap().push(on);
             true
         }
     }
@@ -1493,23 +1824,30 @@ mod tests {
 
     #[test]
     fn dashboard_hides_secrets_and_raw_titles() {
-        let out = render_dashboard(
-            "1920x1080",
-            60,
-            i16::from(SCENE_WINDOW),
-            3,
-            &[SelectableWindow {
-                window_id: 0xabc,
-                label: "Web Browser".into(),
-                width: 1920,
-                height: 1080,
-            }],
-            "Selected desktop window live",
-            "LIVE",
-        );
+        let wins = [SelectableWindow {
+            window_id: 0xabc,
+            label: "Web Browser".into(),
+            width: 1920,
+            height: 1080,
+        }];
+        let toggles = LiveToggles::default();
+        let out = render_dashboard(&DashboardState {
+            resolution: "1920x1080",
+            fps: 60,
+            active_scene: i16::from(SCENE_WINDOW),
+            wanted_slot: 3,
+            windows: &wins,
+            status_reason: "Selected desktop window live",
+            phase: "LIVE",
+            toggles: &toggles,
+        });
         assert!(out.contains("[1] Coming Soon"));
         assert!(out.contains("[2] Mobile Screen"));
         assert!(out.contains("[3] Web Browser"));
+        assert!(out.contains("[c] Cam: OFF"));
+        assert!(out.contains("[a] Audio: ON"));
+        assert!(out.contains("[v] Mic: OFF"));
+        assert!(out.contains("[x] Auto-Clip: OFF"));
         assert!(!out.contains("0xabc"));
         assert!(!out.contains("sk_"));
         assert!(!out.contains("live-video.net"));
@@ -1539,12 +1877,12 @@ mod tests {
             Some(slave),
             Arc::new(move |c| kc.lock().unwrap().push(c)),
         );
-        let msg = b"13rq";
+        let msg = b"13cavxmrq";
         unsafe {
             libc::write(master, msg.as_ptr().cast(), msg.len());
         }
         for _ in 0..30 {
-            if keys.lock().unwrap().len() >= 4 {
+            if keys.lock().unwrap().len() >= 9 {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
@@ -1554,15 +1892,12 @@ mod tests {
             libc::close(master);
             libc::close(slave);
         }
-        assert_eq!(*keys.lock().unwrap(), vec!['1', '3', 'r', 'q']);
+        assert_eq!(*keys.lock().unwrap(), vec!['1', '3', 'c', 'a', 'v', 'x', 'm', 'r', 'q']);
     }
 
     #[test]
     fn guard_loop_transitions_intro_mobile_terminal_window_outro() {
-        let ctrl = MockCtrl {
-            calls: Mutex::new(Vec::new()),
-            fail_first: AtomicBool::new(true), // Proves retry on early startup handshake
-        };
+        let ctrl = MockCtrl::new(true); // Proves retry on early startup handshake
         let insp = MockInspector {
             mode: Mutex::new(0),
         };
@@ -1641,6 +1976,11 @@ mod tests {
                     ctrl: ctrl_r,
                     inspector: m_insp,
                     feeder: None,
+                    cam_feeder: None,
+                    cam_available: false,
+                    mic_available: false,
+                    auto_clip_mgr: None,
+                    initial_auto_clip: false,
                     key_rx: &rx,
                     stopping: st_r,
                     quit_requested: &q_c,
@@ -1676,10 +2016,7 @@ mod tests {
 
     #[test]
     fn pinned_mobile_ignores_terminal_and_switches_via_terminal_keys() {
-        let ctrl = MockCtrl {
-            calls: Mutex::new(Vec::new()),
-            fail_first: AtomicBool::new(false),
-        };
+        let ctrl = MockCtrl::new(false);
         let insp = MockInspector {
             mode: Mutex::new(0),
         };
@@ -1751,6 +2088,11 @@ mod tests {
                     ctrl: ctrl_r,
                     inspector: m_insp,
                     feeder: None,
+                    cam_feeder: None,
+                    cam_available: false,
+                    mic_available: false,
+                    auto_clip_mgr: None,
+                    initial_auto_clip: false,
                     key_rx: &rx,
                     stopping: st_r,
                     quit_requested: &q_c,
@@ -1809,10 +2151,7 @@ mod tests {
 
     #[test]
     fn guard_loop_handles_scrcpy_exit_invalid_slot_and_session_permissions() {
-        let ctrl = MockCtrl {
-            calls: Mutex::new(Vec::new()),
-            fail_first: AtomicBool::new(false),
-        };
+        let ctrl = MockCtrl::new(false);
         let insp = EmptyWindowInspector;
         let (tx, rx) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));
@@ -1897,6 +2236,11 @@ mod tests {
                     ctrl: ctrl_r,
                     inspector: m_insp,
                     feeder: None,
+                    cam_feeder: None,
+                    cam_available: false,
+                    mic_available: false,
+                    auto_clip_mgr: None,
+                    initial_auto_clip: false,
                     key_rx: &rx,
                     stopping: st_r,
                     quit_requested: &q_c,
@@ -1932,5 +2276,135 @@ mod tests {
             0o600
         );
         let _ = fs::remove_dir_all(&sess_td);
+    }
+
+    #[test]
+    fn guard_loop_toggles_cam_audio_and_mic_live() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("tuckfeed_toggles_{nanos}"));
+        fs::create_dir_all(&td).unwrap();
+        let cam_fifo = td.join("cam.yuv");
+        let cfifo = CString::new(cam_fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+
+        let feeder_stop = Arc::new(AtomicBool::new(false));
+        let mut cam_feeder = CamPipeFeeder::start(CamFeedConfig {
+            pipe_path: cam_fifo.clone(),
+            cam_device: "/dev/video0".into(),
+            cap_size: "640x480".into(),
+            out_w: 64,
+            out_h: 36,
+            ff_env: vec![],
+            stopping: Arc::clone(&feeder_stop),
+            on_cam_lost: None,
+        });
+        let _cam_reader = fs::OpenOptions::new().read(true).open(&cam_fifo).unwrap();
+
+        let ctrl = MockCtrl::new(false);
+        let insp = MockInspector {
+            mode: Mutex::new(0),
+        };
+        let (tx, rx) = mpsc::channel();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let quit = Arc::new(AtomicBool::new(false));
+        let skip = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let errs = Mutex::new(Vec::new());
+
+        let opts = StreamOptions {
+            config_path: PathBuf::from("/tmp/s.json"),
+            mode: "pipe".into(),
+            resolution: "1920x1080".into(),
+            fps: 60,
+            bitrate_kbps: 5000,
+            enable_mic: false,
+            enable_cam: false,
+            cam_device: PathBuf::from("/dev/video0"),
+            cam_pos: "bar".into(),
+            v4l2_device: None,
+            vaapi_device: PathBuf::from("/dev/dri/renderD128"),
+            ca_file: PathBuf::from(DEFAULT_CA_FILE),
+            display: ":0.0".into(),
+            fullscreen: true,
+            no_scrcpy: false,
+            no_preview: false,
+            adb_serial: None,
+            audio_monitor: None,
+            audio_mic: None,
+            allow_hosts: vec![],
+            allow_insecure_rtmp: false,
+            encoder: "auto".into(),
+            brand_title: None,
+            brand_socials: vec![],
+            skip_countdown: true,
+            privacy_shield: true,
+            hide_on_switch: false,
+            coming_soon_path: PathBuf::from("/tmp/cs.png"),
+            keep_audio_on_brb: false,
+            window_title: "tuckfeed-scrcpy-1".into(),
+            fit_mode: "contain".into(),
+            use_banners: true,
+            ad_dir: PathBuf::from("/tmp"),
+            banner_bot_path: PathBuf::from("/tmp/bb.png"),
+            intro_path: PathBuf::from("/tmp/in.png"),
+            outro_path: PathBuf::from("/tmp/out.png"),
+            intro_sec: 0.0,
+            outro_sec: 0.0,
+            record_session: false,
+            auto_clip: false,
+            clip_dir: None,
+            segment_sec: 20,
+        };
+
+        thread::scope(|s| {
+            let q_c = Arc::clone(&quit);
+            let m_insp = &insp;
+            let opts_r = &opts;
+            let ctrl_r = &ctrl;
+            let st_r = &stopping;
+            let sk_r = &skip;
+            let err_r = &errs;
+            let cf_r = &cam_feeder;
+            s.spawn(move || {
+                run_privacy_guard_loop(GuardLoopContext {
+                    opts: opts_r,
+                    scrcpy_pid: Some(500),
+                    scrcpy_exited: &exited,
+                    ctrl: ctrl_r,
+                    inspector: m_insp,
+                    feeder: None,
+                    cam_feeder: Some(cf_r),
+                    cam_available: true,
+                    mic_available: true,
+                    auto_clip_mgr: None,
+                    initial_auto_clip: false,
+                    key_rx: &rx,
+                    stopping: st_r,
+                    quit_requested: &q_c,
+                    skip_outro: sk_r,
+                    status_errors: err_r,
+                    session_logger: None,
+                    on_outro_done: &|| {},
+                });
+            });
+            thread::sleep(Duration::from_millis(80));
+            let _ = tx.send('c'); // Toggle Cam ON -> SCENE_LIVE_CAM
+            thread::sleep(Duration::from_millis(100));
+            let _ = tx.send('a'); // Mute stream audio -> false
+            thread::sleep(Duration::from_millis(80));
+            let _ = tx.send('v'); // Unmute mic -> true
+            thread::sleep(Duration::from_millis(80));
+            let _ = tx.send('c'); // Toggle Cam OFF -> SCENE_LIVE
+            thread::sleep(Duration::from_millis(100));
+            quit.store(true, Ordering::Release);
+        });
+
+        let seq: Vec<u8> = ctrl.calls.lock().unwrap().iter().map(|c| c.0).collect();
+        assert_eq!(seq, vec![SCENE_LIVE, SCENE_LIVE_CAM, SCENE_LIVE]);
+        assert_eq!(*ctrl.game_audio.lock().unwrap(), vec![false]);
+        assert_eq!(*ctrl.mic_audio.lock().unwrap(), vec![true]);
+
+        cam_feeder.stop();
+        let _ = fs::remove_dir_all(&td);
     }
 }

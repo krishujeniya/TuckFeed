@@ -15,6 +15,8 @@ type ZmqCtxTermFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 pub trait SceneController: Send + Sync {
     fn set_scene(&self, scene_idx: u8, audio_on: bool) -> bool;
+    fn set_game_audio(&self, on: bool) -> bool;
+    fn set_mic_audio(&self, on: bool) -> bool;
 }
 
 struct ZmqApi {
@@ -240,6 +242,20 @@ impl SceneController for ZmqFilterController {
         let v_ok = st.send_slot(true, &format!("streamselect@privacy map {scene_idx}"));
         let a_ok = st.send_slot(false, &format!("volume@amute volume {}", if audio_on { "1" } else { "0" }));
         v_ok && a_ok
+    }
+
+    fn set_game_audio(&self, on: bool) -> bool {
+        let Ok(mut st) = self.inner.lock() else {
+            return false;
+        };
+        st.send_slot(false, &format!("volume@agame volume {}", if on { "1" } else { "0" }))
+    }
+
+    fn set_mic_audio(&self, on: bool) -> bool {
+        let Ok(mut st) = self.inner.lock() else {
+            return false;
+        };
+        st.send_slot(false, &format!("volume@amic volume {}", if on { "1" } else { "0" }))
     }
 }
 

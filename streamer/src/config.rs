@@ -20,6 +20,7 @@ pub const SCENE_COMING_SOON: u8 = 1;
 pub const SCENE_INTRO: u8 = 2;
 pub const SCENE_OUTRO: u8 = 3;
 pub const SCENE_WINDOW: u8 = 4;
+pub const SCENE_LIVE_CAM: u8 = 5;
 
 pub const WINDOW_FEED_WIDTH: u32 = 1280;
 pub const WINDOW_FEED_HEIGHT: u32 = 720;
@@ -291,6 +292,7 @@ pub fn scene_label(scene: u8) -> &'static str {
         SCENE_INTRO => "intro",
         SCENE_OUTRO => "outro",
         SCENE_WINDOW => "window",
+        SCENE_LIVE_CAM => "live_cam",
         _ => "unknown",
     }
 }

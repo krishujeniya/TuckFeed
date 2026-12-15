@@ -1,9 +1,10 @@
+use clap::CommandFactory;
 use tuckfeed::config::{
     DEFAULT_CA_FILE, SCENE_COMING_SOON, SCENE_LIVE, StreamOptions, StreamTarget, load_stream_target,
     load_stream_targets, redact_secrets,
 };
 use tuckfeed::pipeline::{FfmpegBuildInput, build_ffmpeg_command, build_scrcpy_command};
-use tuckfeed::ui::run_cli_with;
+use tuckfeed::ui::{CliArgs, run_cli_with};
 use tuckfeed::x11::{ScenePolicyInput, classify_wm_class, evaluate_scene_policy};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -17,6 +18,15 @@ fn cli_validation_rejects_bad_flags_and_bounds() {
     assert_eq!(run_cli_with(["tuckfeed", "--no-scrcpy", "--mode", "pipe"]), 2);
     assert_eq!(run_cli_with(["tuckfeed", "--display", ":0.0;rm"]), 2);
     assert_eq!(run_cli_with(["tuckfeed", "--segment-sec", "2"]), 2);
+    assert_eq!(run_cli_with(["tuckfeed", "-h"]), 0);
+
+    let help = CliArgs::command().render_help().to_string();
+    assert!(help.contains("-c, --check"));
+    assert!(help.contains("-i, --init"));
+    assert!(help.contains("-h, --help"));
+    assert!(!help.contains("--cam"));
+    assert!(!help.contains("--auto-clip"));
+    assert!(!help.contains("--record-session"));
 }
 
 #[test]
@@ -99,7 +109,9 @@ fn integration_full_command_generation_and_privacy_isolation() {
             video_sock: Some(Path::new("/tmp/v.sock")),
             audio_sock: Some(Path::new("/tmp/a.sock")),
             win_pipe: Some(Path::new("/tmp/win.yuv")),
+            cam_pipe: None,
             session_dir: Some(Path::new("/tmp/tuck_sess")),
+            banner_bot_cam_path: None,
             cam_slot: None,
             cam_frame_path: None,
             cam_capture_size: None,

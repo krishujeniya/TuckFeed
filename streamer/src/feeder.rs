@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const FRAME_BYTES: usize = (WINDOW_FEED_WIDTH as usize * WINDOW_FEED_HEIGHT as usize * 3) / 2;
+type SpawnChildFn<T> = Arc<dyn Fn(&T) -> Option<Child> + Send + Sync>;
 
 pub fn make_black_yuv420p(w: u32, h: u32) -> Vec<u8> {
     let y_len = w as usize * h as usize;
@@ -88,33 +88,11 @@ fn write_frame_interruptible(fd: i32, frame: &[u8], stopping: &AtomicBool) -> bo
     true
 }
 
-fn spawn_window_capture(display: &str, wid: u32, ff_env: &[(String, String)]) -> Option<Child> {
-    let vf = format!(
-        "scale={WINDOW_FEED_WIDTH}:{WINDOW_FEED_HEIGHT}:force_original_aspect_ratio=decrease,\
-         pad={WINDOW_FEED_WIDTH}:{WINDOW_FEED_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p"
-    );
+fn spawn_ffmpeg_raw_pipe(args: &[String], ff_env: &[(String, String)]) -> Option<Child> {
     let mut cmd = Command::new(resolve_ffmpeg_bin());
-    cmd.args([
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "x11grab",
-        "-window_id",
-        &wid.to_string(),
-        "-framerate",
-        &WINDOW_FEED_FPS.to_string(),
-        "-i",
-        display,
-        "-vf",
-        &vf,
-        "-f",
-        "rawvideo",
-        "pipe:1",
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     for (k, v) in ff_env {
         cmd.env(k, v);
     }
@@ -124,35 +102,99 @@ fn spawn_window_capture(display: &str, wid: u32, ff_env: &[(String, String)]) ->
     cmd.spawn().ok()
 }
 
-struct SharedState {
-    target_wid: Option<u32>,
+fn spawn_window_capture(display: &str, wid: u32, ff_env: &[(String, String)]) -> Option<Child> {
+    let vf = format!(
+        "scale={WINDOW_FEED_WIDTH}:{WINDOW_FEED_HEIGHT}:force_original_aspect_ratio=decrease,\
+         pad={WINDOW_FEED_WIDTH}:{WINDOW_FEED_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p"
+    );
+    let args = [
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-f".into(),
+        "x11grab".into(),
+        "-window_id".into(),
+        wid.to_string(),
+        "-framerate".into(),
+        WINDOW_FEED_FPS.to_string(),
+        "-i".into(),
+        display.to_string(),
+        "-vf".into(),
+        vf,
+        "-f".into(),
+        "rawvideo".into(),
+        "pipe:1".into(),
+    ];
+    spawn_ffmpeg_raw_pipe(&args, ff_env)
+}
+
+fn spawn_cam_capture(
+    cam_device: &str,
+    cap_size: &str,
+    out_w: u32,
+    out_h: u32,
+    ff_env: &[(String, String)],
+) -> Option<Child> {
+    let vf = format!(
+        "scale={out_w}:{out_h}:force_original_aspect_ratio=increase,crop={out_w}:{out_h},setsar=1,format=yuv420p"
+    );
+    let args = [
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-f".into(),
+        "v4l2".into(),
+        "-input_format".into(),
+        "yuyv422".into(),
+        "-video_size".into(),
+        cap_size.to_string(),
+        "-framerate".into(),
+        "30".into(),
+        "-i".into(),
+        cam_device.to_string(),
+        "-vf".into(),
+        vf,
+        "-f".into(),
+        "rawvideo".into(),
+        "pipe:1".into(),
+    ];
+    spawn_ffmpeg_raw_pipe(&args, ff_env)
+}
+
+struct SharedState<T> {
+    target: Option<T>,
     child: Option<Child>,
 }
 
-pub struct WindowPipeFeeder {
-    shared: Arc<Mutex<SharedState>>,
+struct RawVideoPipeFeeder<T: PartialEq + Clone + Send + 'static> {
+    shared: Arc<Mutex<SharedState<T>>>,
     generation: Arc<AtomicU64>,
     stopping: Arc<AtomicBool>,
+    label: &'static str,
     handle: Option<JoinHandle<()>>,
 }
 
-impl WindowPipeFeeder {
-    pub fn start(
+impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
+    fn start(
         pipe_path: PathBuf,
-        display: String,
-        ff_env: Vec<(String, String)>,
+        width: u32,
+        height: u32,
+        label: &'static str,
         stopping: Arc<AtomicBool>,
-        on_window_lost: Option<Arc<dyn Fn() + Send + Sync>>,
+        spawn_fn: SpawnChildFn<T>,
+        on_lost: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let shared = Arc::new(Mutex::new(SharedState {
-            target_wid: None,
+            target: None,
             child: None,
         }));
         let generation = Arc::new(AtomicU64::new(0));
-
         let sh_clone = Arc::clone(&shared);
         let gen_clone = Arc::clone(&generation);
         let stop_clone = Arc::clone(&stopping);
+        let frame_bytes = (width as usize * height as usize * 3) / 2;
 
         let handle = thread::spawn(move || {
             let Ok(cpath) = CString::new(pipe_path.to_string_lossy().as_bytes()) else {
@@ -162,16 +204,16 @@ impl WindowPipeFeeder {
             if fd < 0 {
                 return;
             }
-            let black = make_black_yuv420p(WINDOW_FEED_WIDTH, WINDOW_FEED_HEIGHT);
-            let mut frame_buf = vec![0u8; FRAME_BYTES];
+            let black = make_black_yuv420p(width, height);
+            let mut frame_buf = vec![0u8; frame_bytes];
 
             while !stop_clone.load(Ordering::Relaxed) {
-                let (wid, gen_id) = {
+                let (target, gen_id) = {
                     let st = sh_clone.lock().unwrap();
-                    (st.target_wid, gen_clone.load(Ordering::Acquire))
+                    (st.target.clone(), gen_clone.load(Ordering::Acquire))
                 };
 
-                let Some(active_wid) = wid else {
+                let Some(active_target) = target else {
                     if !write_frame_interruptible(fd, &black, &stop_clone) {
                         break;
                     }
@@ -190,16 +232,16 @@ impl WindowPipeFeeder {
                 };
                 if active_child.as_mut().map(|c| c.try_wait().ok().flatten().is_some()).unwrap_or(true) {
                     if let Some(mut old_c) = active_child.take() {
-                        terminate_child(&mut old_c, "window-feeder");
+                        terminate_child(&mut old_c, label);
                     }
-                    let spawned = spawn_window_capture(&display, active_wid, &ff_env);
+                    let spawned = spawn_fn(&active_target);
                     if spawned.is_none() {
                         let mut st = sh_clone.lock().unwrap();
-                        if st.target_wid == Some(active_wid) {
-                            st.target_wid = None;
+                        if st.target.as_ref() == Some(&active_target) {
+                            st.target = None;
                             gen_clone.fetch_add(1, Ordering::Release);
                         }
-                        if let Some(cb) = &on_window_lost {
+                        if let Some(cb) = &on_lost {
                             cb();
                         }
                         continue;
@@ -221,7 +263,7 @@ impl WindowPipeFeeder {
                 };
 
                 if !ok_read {
-                    terminate_child(&mut child, "window-feeder");
+                    terminate_child(&mut child, label);
                     if !stop_clone.load(Ordering::Relaxed) && gen_clone.load(Ordering::Acquire) == gen_id {
                         let _ = write_frame_interruptible(fd, &black, &stop_clone);
                         thread::sleep(Duration::from_millis(120));
@@ -234,7 +276,7 @@ impl WindowPipeFeeder {
                     if gen_clone.load(Ordering::Acquire) == gen_id && st.child.is_none() {
                         st.child = Some(child);
                     } else {
-                        terminate_child(&mut child, "window-feeder");
+                        terminate_child(&mut child, label);
                         continue;
                     }
                 }
@@ -246,12 +288,12 @@ impl WindowPipeFeeder {
 
             let old_child = {
                 let mut st = sh_clone.lock().unwrap();
-                st.target_wid = None;
+                st.target = None;
                 st.child.take()
             };
             if let Some(mut c) = old_child {
                 let _ = c.stdout.take();
-                terminate_child(&mut c, "window-feeder");
+                terminate_child(&mut c, label);
             }
             unsafe {
                 libc::close(fd);
@@ -262,27 +304,28 @@ impl WindowPipeFeeder {
             shared,
             generation,
             stopping,
+            label,
             handle: Some(handle),
         }
     }
 
-    pub fn set_target(&self, wid: Option<u32>) {
+    fn set_target(&self, target: Option<T>) {
         let old = {
             let mut st = self.shared.lock().unwrap();
-            if st.target_wid == wid {
+            if st.target == target {
                 return;
             }
-            st.target_wid = wid;
+            st.target = target;
             self.generation.fetch_add(1, Ordering::Release);
             st.child.take()
         };
         if let Some(mut c) = old {
             let _ = c.stdout.take();
-            terminate_child(&mut c, "window-feeder");
+            terminate_child(&mut c, self.label);
         }
     }
 
-    pub fn stop(&mut self) {
+    fn stop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         self.set_target(None);
         if let Some(h) = self.handle.take() {
@@ -291,9 +334,95 @@ impl WindowPipeFeeder {
     }
 }
 
-impl Drop for WindowPipeFeeder {
+impl<T: PartialEq + Clone + Send + 'static> Drop for RawVideoPipeFeeder<T> {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+pub struct WindowPipeFeeder {
+    inner: RawVideoPipeFeeder<u32>,
+}
+
+impl WindowPipeFeeder {
+    pub fn start(
+        pipe_path: PathBuf,
+        display: String,
+        ff_env: Vec<(String, String)>,
+        stopping: Arc<AtomicBool>,
+        on_window_lost: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let spawn_fn: SpawnChildFn<u32> = Arc::new(move |&wid| spawn_window_capture(&display, wid, &ff_env));
+        Self {
+            inner: RawVideoPipeFeeder::start(
+                pipe_path,
+                WINDOW_FEED_WIDTH,
+                WINDOW_FEED_HEIGHT,
+                "window-feeder",
+                stopping,
+                spawn_fn,
+                on_window_lost,
+            ),
+        }
+    }
+
+    pub fn set_target(&self, wid: Option<u32>) {
+        self.inner.set_target(wid);
+    }
+
+    pub fn stop(&mut self) {
+        self.inner.stop();
+    }
+}
+
+pub struct CamFeedConfig {
+    pub pipe_path: PathBuf,
+    pub cam_device: String,
+    pub cap_size: String,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub ff_env: Vec<(String, String)>,
+    pub stopping: Arc<AtomicBool>,
+    pub on_cam_lost: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+pub struct CamPipeFeeder {
+    inner: RawVideoPipeFeeder<bool>,
+}
+
+impl CamPipeFeeder {
+    pub fn start(cfg: CamFeedConfig) -> Self {
+        let CamFeedConfig {
+            pipe_path,
+            cam_device,
+            cap_size,
+            out_w,
+            out_h,
+            ff_env,
+            stopping,
+            on_cam_lost,
+        } = cfg;
+        let spawn_fn: SpawnChildFn<bool> =
+            Arc::new(move |_| spawn_cam_capture(&cam_device, &cap_size, out_w, out_h, &ff_env));
+        Self {
+            inner: RawVideoPipeFeeder::start(
+                pipe_path,
+                out_w,
+                out_h,
+                "cam-feeder",
+                stopping,
+                spawn_fn,
+                on_cam_lost,
+            ),
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.inner.set_target(if enabled { Some(true) } else { None });
+    }
+
+    pub fn stop(&mut self) {
+        self.inner.stop();
     }
 }
 
@@ -323,6 +452,37 @@ mod tests {
 
         drop(f);
         feeder.stop();
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn cam_feeder_pumps_idle_black_frame_and_stops_cleanly() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("tuckfeed_cam_feed_{nanos}"));
+        fs::create_dir_all(&td).unwrap();
+        let fifo = td.join("cam.yuv");
+        let cfifo = CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let mut cam = CamPipeFeeder::start(CamFeedConfig {
+            pipe_path: fifo.clone(),
+            cam_device: "/dev/video0".into(),
+            cap_size: "640x480".into(),
+            out_w: 64,
+            out_h: 36,
+            ff_env: vec![],
+            stopping: Arc::clone(&stopping),
+            on_cam_lost: None,
+        });
+
+        let mut f = fs::OpenOptions::new().read(true).custom_flags(0).open(&fifo).unwrap();
+        let mut buf = [0u8; 1024];
+        assert_eq!(f.read(&mut buf).unwrap(), 1024);
+        assert!(buf.iter().all(|b| *b == 0x10));
+
+        drop(f);
+        cam.stop();
         let _ = fs::remove_dir_all(&td);
     }
 }
