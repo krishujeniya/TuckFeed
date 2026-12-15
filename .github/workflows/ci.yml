@@ -24,6 +24,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: streamer
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Clippy & Unit/Integration Tests
         run: |
           cargo clippy --all-targets -- -D warnings
