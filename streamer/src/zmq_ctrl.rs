@@ -154,8 +154,11 @@ impl ZmqState {
             if sent >= 0 {
                 let mut buf = [0u8; 128];
                 let n = unsafe { (self.api.recv)(active_sock, buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if n > 0 && buf[..n as usize].starts_with(b"0") {
-                    return true;
+                if n > 0 {
+                    let used = (n as usize).min(buf.len());
+                    if buf[..used].starts_with(b"0") {
+                        return true;
+                    }
                 }
             }
             if attempt == 0 {

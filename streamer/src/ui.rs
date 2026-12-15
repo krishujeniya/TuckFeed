@@ -4,24 +4,25 @@ use crate::config::{
     SCENE_LIVE_CAM, SCENE_OUTRO, SCENE_WINDOW, SelectableWindow, StreamOptions, StreamTarget,
     TuckError, config_dir, default_ad_dir, default_clip_sessions_dir, display_regex,
     format_utc_iso_and_stamp, generated_assets_dir, load_stream_targets, prepare_session_dir,
-    redact_secrets, resolve_default_config_path, resolve_kick_clipper_bin, scene_label,
+    redact_secrets, resolve_default_config_path, resolve_kick_clipper_bin, runtime_temp_base,
+    scene_label, stream_key_regex,
 };
-use crate::feeder::{CamFeedConfig, CamPipeFeeder, WindowPipeFeeder};
+use crate::feeder::{CamFeedConfig, CamPipeFeeder, MobileFeedConfig, MobilePipeFeeder, WindowPipeFeeder};
 use crate::pipeline::{
     FfmpegBuildInput, InstanceLock, PreflightResult, apply_pdeathsig_pre_exec,
     build_ffmpeg_command, build_ffmpeg_env, build_scrcpy_command, default_bitrate_kbps,
-    resolve_stream_resolution, run_preflight, terminate_child,
+    mobile_feed_dimensions, resolve_stream_resolution, run_preflight, terminate_child,
 };
 use crate::x11::{
     ScenePolicyInput, WindowInspector, X11Inspector, detect_x11_screen_size, evaluate_scene_policy,
 };
 use crate::zmq_ctrl::{SceneController, ZmqFilterController};
 use clap::{Parser, ValueEnum};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +41,11 @@ extern "C" fn handle_posix_signal(sig: libc::c_int) {
     }
 }
 
-struct SignalGuard;
+struct SignalGuard {
+    prev_int: libc::sigaction,
+    prev_term: libc::sigaction,
+    prev_usr1: libc::sigaction,
+}
 
 impl SignalGuard {
     fn install() -> Self {
@@ -48,13 +53,89 @@ impl SignalGuard {
         GLOBAL_GRACEFUL_QUIT.store(false, Ordering::SeqCst);
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
+            let mut prev_int: libc::sigaction = std::mem::zeroed();
+            let mut prev_term: libc::sigaction = std::mem::zeroed();
+            let mut prev_usr1: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handle_posix_signal as *const () as usize;
             sa.sa_flags = libc::SA_RESTART;
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &sa, &mut prev_int);
+            libc::sigaction(libc::SIGTERM, &sa, &mut prev_term);
+            libc::sigaction(libc::SIGUSR1, &sa, &mut prev_usr1);
+            Self {
+                prev_int,
+                prev_term,
+                prev_usr1,
+            }
         }
-        Self
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+            libc::sigaction(libc::SIGUSR1, &self.prev_usr1, std::ptr::null_mut());
+        }
+    }
+}
+
+fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| TuckError::Runtime(format!("Failed writing {}: {e}", path.display())))?;
+    f.write_all(data)
+        .map_err(|e| TuckError::Runtime(format!("Failed writing {}: {e}", path.display())))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", path.display())))?;
+    Ok(())
+}
+
+fn drain_escape_sequence(tty_fd: i32) {
+    let mut first = 0u8;
+    let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::FD_ZERO(&mut rfds);
+        libc::FD_SET(tty_fd, &mut rfds);
+    }
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 20_000,
+    };
+    if unsafe { libc::select(tty_fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv) } <= 0 {
+        return;
+    }
+    if unsafe { libc::read(tty_fd, (&mut first as *mut u8).cast(), 1) } <= 0 {
+        return;
+    }
+    if first != b'[' && first != b'O' {
+        return;
+    }
+    for _ in 0..16 {
+        let mut rfds2: libc::fd_set = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::FD_ZERO(&mut rfds2);
+            libc::FD_SET(tty_fd, &mut rfds2);
+        }
+        let mut tv2 = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 10_000,
+        };
+        if unsafe { libc::select(tty_fd + 1, &mut rfds2, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv2) } <= 0 {
+            break;
+        }
+        let mut b = 0u8;
+        if unsafe { libc::read(tty_fd, (&mut b as *mut u8).cast(), 1) } <= 0 {
+            break;
+        }
+        if (0x40..=0x7E).contains(&b) {
+            break;
+        }
     }
 }
 
@@ -108,6 +189,10 @@ impl KeyListener {
                     let n = unsafe { libc::read(tty_fd, (&mut ch as *mut u8).cast(), 1) };
                     if n <= 0 {
                         break;
+                    }
+                    if ch == 0x1b {
+                        drain_escape_sequence(tty_fd);
+                        continue;
                     }
                     let c = (ch as char).to_ascii_lowercase();
                     if matches!(c, '1'..='9' | 'c' | 'a' | 'v' | 'x' | 'm' | 'r' | 'q') {
@@ -272,15 +357,14 @@ impl SessionLogger {
         let meta_path = sess_dir.join("session.json");
         let meta_txt = serde_json::to_string_pretty(&meta)
             .map_err(|e| TuckError::Runtime(format!("Failed serializing session metadata: {e}")))?;
-        fs::write(&meta_path, meta_txt)
-            .map_err(|e| TuckError::Runtime(format!("Failed writing {}: {e}", meta_path.display())))?;
-        fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", meta_path.display())))?;
+        write_private_file(&meta_path, meta_txt.as_bytes())?;
 
         let events_path = sess_dir.join("events.jsonl");
         let events_file = fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&events_path)
             .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", events_path.display())))?;
         fs::set_permissions(&events_path, fs::Permissions::from_mode(0o600))
@@ -409,6 +493,8 @@ impl AutoClipManager {
             let log_file = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&log_path)
                 .map_err(|e| format!("Failed opening {}: {e}", log_path.display()))?;
             let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
@@ -474,7 +560,7 @@ impl AutoClipManager {
                 terminate_child(&mut clip_child, "kick-clipper");
             } else {
                 println!("[*] Finishing final agy auto-clip pass...");
-                let deadline = Instant::now() + Duration::from_secs(20);
+                let deadline = Instant::now() + Duration::from_secs(45);
                 while Instant::now() < deadline {
                     if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed)
                         || !matches!(clip_child.try_wait(), Ok(None))
@@ -502,6 +588,7 @@ pub struct GuardLoopContext<'a> {
     pub inspector: &'a dyn WindowInspector,
     pub feeder: Option<&'a WindowPipeFeeder>,
     pub cam_feeder: Option<&'a CamPipeFeeder>,
+    pub cam_lost: &'a AtomicBool,
     pub cam_available: bool,
     pub mic_available: bool,
     pub auto_clip_mgr: Option<&'a AutoClipManager>,
@@ -510,7 +597,7 @@ pub struct GuardLoopContext<'a> {
     pub stopping: &'a AtomicBool,
     pub quit_requested: &'a AtomicBool,
     pub skip_outro: &'a AtomicBool,
-    pub status_errors: &'a Mutex<Vec<String>>,
+    pub status_errors: &'a Mutex<VecDeque<(String, Instant)>>,
     pub session_logger: Option<&'a SessionLogger>,
     pub on_outro_done: &'a dyn Fn(),
 }
@@ -524,6 +611,7 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         inspector,
         feeder,
         cam_feeder,
+        cam_lost,
         cam_available,
         mic_available,
         auto_clip_mgr,
@@ -652,6 +740,7 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
                 'c' => {
                     if cam_available && cam_feeder.is_some() {
                         cam_enabled = !cam_enabled;
+                        cam_lost.store(false, Ordering::Release);
                         mark_flash = Some((
                             format!("Camera {}", if cam_enabled { "ON" } else { "OFF" }),
                             Instant::now() + Duration::from_secs(2),
@@ -727,14 +816,15 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
                 '1' => {
                     wanted_slot = 1;
                     selected_wid = None;
+                    terminal_latched = false;
                 }
                 '2' => {
                     wanted_slot = 2;
                     selected_wid = None;
+                    terminal_latched = false;
                 }
                 '3'..='9' => {
                     let idx = (key as u8 - b'3') as usize;
-                    windows = inspector.list_selectable_windows(&opts.window_title);
                     if let Some(w) = windows.get(idx) {
                         wanted_slot = key as u8 - b'0';
                         selected_wid = Some(w.window_id);
@@ -750,9 +840,26 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
             last_refresh = Instant::now();
             if wanted_slot >= 3
                 && let Some(sw) = selected_wid
-                    && let Some(pos) = windows.iter().position(|w| w.window_id == sw) {
-                        wanted_slot = (pos + 3) as u8;
-                    }
+            {
+                if let Some(pos) = windows.iter().position(|w| w.window_id == sw) {
+                    wanted_slot = (pos + 3) as u8;
+                } else {
+                    wanted_slot = 1;
+                    selected_wid = None;
+                    mark_flash = Some((
+                        "Selected window closed; holding Coming Soon".into(),
+                        Instant::now() + Duration::from_secs(3),
+                    ));
+                }
+            }
+        }
+
+        if cam_lost.swap(false, Ordering::AcqRel) && cam_enabled {
+            cam_enabled = false;
+            mark_flash = Some((
+                "Camera busy or disconnected; toggled OFF".into(),
+                Instant::now() + Duration::from_secs(3),
+            ));
         }
 
         if !opts.record_session && !auto_clip_on && last_prune.elapsed() >= Duration::from_secs(30) {
@@ -764,13 +871,20 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
 
         let snap = inspector.snapshot(selected_wid);
         let cur_terms: HashSet<u32> = snap.terminal_windows.iter().copied().collect();
-        if cur_terms.difference(&known_terminals).next().is_some() {
+        let new_term_opened = cur_terms.difference(&known_terminals).next().is_some();
+        if new_term_opened {
             terminal_latched = true;
         }
-        known_terminals = cur_terms;
-        if !snap.active_is_terminal && !snap.terminal_above_active && !snap.selected_covered_by_terminal {
+        if cur_terms.is_empty()
+            || (!new_term_opened
+                && known_terminals.difference(&cur_terms).next().is_some()
+                && !snap.active_is_terminal
+                && !snap.terminal_above_active
+                && !snap.selected_covered_by_terminal)
+        {
             terminal_latched = false;
         }
+        known_terminals = cur_terms;
 
         let (mut target_scene, mut reason, audio_on) = if wanted_slot == 2 && scrcpy_exited.load(Ordering::Relaxed) {
             (SCENE_COMING_SOON, "Mobile connection closed".to_string(), false)
@@ -820,10 +934,17 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
             }
         }
 
-        if let Ok(errs) = status_errors.lock()
-            && let Some(last) = errs.last() {
+        if let Ok(mut errs) = status_errors.lock() {
+            let now = Instant::now();
+            while errs.front().is_some_and(|(_, until)| now >= *until) {
+                errs.pop_front();
+            }
+            if mark_flash.is_none()
+                && let Some((last, _)) = errs.back()
+            {
                 reason = last.clone();
             }
+        }
 
         let toggles = current_toggles(cam_enabled, game_audio_on, mic_on, auto_clip_on);
         let view = render_dashboard(&DashboardState {
@@ -943,17 +1064,28 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     }
 
     let _lock = InstanceLock::acquire(None)?;
-    let runtime_base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(generated_assets_dir);
+    let runtime_base = runtime_temp_base();
     let temp = RuntimeTempDir::create(&runtime_base)?;
 
-    let pipe_path = if opts.mode == "pipe" {
-        let p = temp.path().join("mobile.mkv");
-        make_fifo(&p)?;
-        Some(p)
+    let use_mobile_bridge = opts.privacy_shield && opts.mode == "pipe";
+    let (pipe_path, mobile_v_pipe, mobile_a_pipe, bridge_a_pipe) = if opts.mode == "pipe" {
+        if use_mobile_bridge {
+            let sc_mkv = temp.path().join("scrcpy.mkv");
+            let mv = temp.path().join("mobile_v.yuv");
+            let ma = temp.path().join("mobile_a.pcm");
+            let ba = temp.path().join("bridge_a.pcm");
+            make_fifo(&sc_mkv)?;
+            make_fifo(&mv)?;
+            make_fifo(&ma)?;
+            make_fifo(&ba)?;
+            (Some(sc_mkv), Some(mv), Some(ma), Some(ba))
+        } else {
+            let p = temp.path().join("mobile.mkv");
+            make_fifo(&p)?;
+            (Some(p), None, None, None)
+        }
     } else {
-        None
+        (None, None, None, None)
     };
 
     let win_pipe = if opts.privacy_shield {
@@ -987,7 +1119,8 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     let quit_requested = Arc::new(AtomicBool::new(false));
     let skip_outro = Arc::new(AtomicBool::new(false));
     let scrcpy_exited = Arc::new(AtomicBool::new(false));
-    let status_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cam_lost = Arc::new(AtomicBool::new(false));
+    let status_errors = Arc::new(Mutex::new(VecDeque::<(String, Instant)>::new()));
 
     let mut scrcpy_child: Option<Child> = None;
     if !opts.no_scrcpy {
@@ -1043,12 +1176,50 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         None
     };
 
+    let mobile_feeder = if use_mobile_bridge
+        && let (Some(sc_mkv), Some(mv), Some(ma), Some(ba)) = (
+            pipe_path.clone(),
+            mobile_v_pipe.clone(),
+            mobile_a_pipe.clone(),
+            bridge_a_pipe.clone(),
+        )
+    {
+        let (mw, mh) = mobile_feed_dimensions(opts)?;
+        let vaapi_opt = if preflight.encoder == "h264_vaapi" {
+            Some(opts.vaapi_device.clone())
+        } else {
+            None
+        };
+        let sc_ex_c = Arc::clone(&scrcpy_exited);
+        let mf = Arc::new(MobilePipeFeeder::start(MobileFeedConfig {
+            scrcpy_mkv_pipe: sc_mkv,
+            video_pipe: mv,
+            audio_pipe: ma,
+            bridge_audio_pipe: ba,
+            vaapi_device: vaapi_opt,
+            out_w: mw,
+            out_h: mh,
+            fit_mode: opts.fit_mode.clone(),
+            pad_top: opts.fit_mode == "contain" && opts.use_banners,
+            ff_env: ff_env.clone(),
+            stopping: Arc::clone(&stopping),
+            on_mobile_lost: Some(Arc::new(move || {
+                sc_ex_c.store(true, Ordering::Release);
+            })),
+        }));
+        mf.set_active(true);
+        Some(mf)
+    } else {
+        None
+    };
+
     let cam_feeder = if let Some(cp) = cam_pipe.clone() {
         let (cw, ch) = if let Some(slot) = &preflight.cam_slot {
             (slot.w, slot.h)
         } else {
             (320, 240)
         };
+        let cam_lost_cb = Arc::clone(&cam_lost);
         Some(Arc::new(CamPipeFeeder::start(CamFeedConfig {
             pipe_path: cp,
             cam_device: opts.cam_device.to_string_lossy().into_owned(),
@@ -1057,7 +1228,9 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             out_h: ch,
             ff_env: ff_env.clone(),
             stopping: Arc::clone(&stopping),
-            on_cam_lost: None,
+            on_cam_lost: Some(Arc::new(move || {
+                cam_lost_cb.store(true, Ordering::Release);
+            })),
         })))
     } else {
         None
@@ -1084,13 +1257,28 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         mgr.mark_used();
     }
 
+    let mobile_v_sz = if mobile_v_pipe.is_some() {
+        let (mw, mh) = mobile_feed_dimensions(opts)?;
+        Some(format!("{mw}x{mh}"))
+    } else {
+        None
+    };
+    let mic_for_ffmpeg = if opts.privacy_shield || opts.enable_mic {
+        preflight.mic.as_deref()
+    } else {
+        None
+    };
+
     let ff_cmd = build_ffmpeg_command(
         opts,
         targets,
         &FfmpegBuildInput {
             monitor_source: preflight.monitor.as_deref(),
-            mic_source: preflight.mic.as_deref(),
+            mic_source: mic_for_ffmpeg,
             pipe_path: pipe_path.as_deref(),
+            mobile_v_pipe: mobile_v_pipe.as_deref(),
+            mobile_a_pipe: mobile_a_pipe.as_deref(),
+            mobile_v_size: mobile_v_sz.as_deref(),
             video_sock: video_sock.as_deref(),
             audio_sock: audio_sock.as_deref(),
             win_pipe: win_pipe.as_deref(),
@@ -1183,11 +1371,19 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         let errs_c = Arc::clone(&status_errors);
         let feeder_c = feeder.clone();
         let cam_feeder_c = cam_feeder.clone();
+        let cam_lost_c = Arc::clone(&cam_lost);
         let cam_avail = preflight.cam_available;
         let mic_avail = preflight.mic.is_some();
         let clip_mgr_c = auto_clip_mgr.clone();
         let lg_guard = session_logger.clone();
         Some(thread::spawn(move || {
+            let abort_guard = |msg: &str| {
+                eprintln!("\n[error] {msg}");
+                st_c.store(true, Ordering::Release);
+                unsafe {
+                    libc::kill(ff_pid, libc::SIGTERM);
+                }
+            };
             for _ in 0..120 {
                 if st_c.load(Ordering::Relaxed) || GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
                     return;
@@ -1198,13 +1394,22 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
                 thread::sleep(Duration::from_millis(50));
             }
             if !vs_c.exists() || !as_c.exists() {
+                abort_guard("FFmpeg ZMQ sockets did not initialize within 6s");
                 return;
             }
-            let Ok(ctrl) = ZmqFilterController::connect(&vs_c, &as_c) else {
-                return;
+            let ctrl = match ZmqFilterController::connect(&vs_c, &as_c) {
+                Ok(c) => c,
+                Err(e) => {
+                    abort_guard(&format!("ZMQ control connect failed: {e}"));
+                    return;
+                }
             };
-            let Ok(x11) = X11Inspector::open(&opts_c.display) else {
-                return;
+            let x11 = match X11Inspector::open(&opts_c.display) {
+                Ok(x) => x,
+                Err(e) => {
+                    abort_guard(&format!("X11 display open failed: {e}"));
+                    return;
+                }
             };
             let done_stop = Arc::clone(&st_c);
             run_privacy_guard_loop(GuardLoopContext {
@@ -1215,6 +1420,7 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
                 inspector: &x11,
                 feeder: feeder_c.as_deref(),
                 cam_feeder: cam_feeder_c.as_deref(),
+                cam_lost: &cam_lost_c,
                 cam_available: cam_avail,
                 mic_available: mic_avail,
                 auto_clip_mgr: clip_mgr_c.as_deref(),
@@ -1248,8 +1454,11 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
                 let clean = redact_secrets(&line, &secret_refs);
                 if !clean.is_empty() && !qr_stderr.load(Ordering::Relaxed)
                     && let Ok(mut list) = errs_stderr.lock() {
-                        let snippet: String = clean.chars().take(60).collect();
-                        list.push(format!("Encoder notice: {snippet}"));
+                        let snippet: String = clean.chars().take(120).collect();
+                        if list.len() >= 10 {
+                            list.pop_front();
+                        }
+                        list.push_back((format!("Encoder notice: {snippet}"), Instant::now() + Duration::from_secs(5)));
                     }
             }
         })
@@ -1262,9 +1471,17 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             println!("\n[*] Stopping stream immediately...");
             break;
         }
+        if GLOBAL_GRACEFUL_QUIT.load(Ordering::Relaxed) && !opts.privacy_shield {
+            quit_requested.store(true, Ordering::Release);
+            stopping.store(true, Ordering::Release);
+            break;
+        }
         if let Some(sc) = scrcpy_child.as_mut()
             && matches!(sc.try_wait(), Ok(Some(_))) {
                 scrcpy_exited.store(true, Ordering::Release);
+                if let Some(mf) = &mobile_feeder {
+                    mf.set_active(false);
+                }
                 let pipe_not_ready = opts.mode == "pipe"
                     && video_sock.as_ref().is_some_and(|vs| !vs.exists());
                 if pipe_not_ready {
@@ -1291,6 +1508,9 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
 
     stopping.store(true, Ordering::Release);
     key_listener.stop();
+    if let Some(h) = guard_handle {
+        let _ = h.join();
+    }
     if let Some(cf) = cam_feeder
         && let Ok(mut own) = Arc::try_unwrap(cf) {
             own.stop();
@@ -1299,12 +1519,13 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         && let Ok(mut own) = Arc::try_unwrap(fd) {
             own.stop();
         }
+    if let Some(mf) = mobile_feeder
+        && let Ok(mut own) = Arc::try_unwrap(mf) {
+            own.stop();
+        }
     terminate_child(&mut ff_child, "ffmpeg");
     if let Some(sc) = scrcpy_child.as_mut() {
         terminate_child(sc, "scrcpy");
-    }
-    if let Some(h) = guard_handle {
-        let _ = h.join();
     }
     if let Some(h) = stderr_handle {
         let _ = h.join();
@@ -1317,11 +1538,15 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     }
 
     if quit_requested.load(Ordering::Relaxed) && !GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
-        println!("\n[*] Outro finished. Stream stopped cleanly.");
+        if opts.privacy_shield {
+            println!("\n[*] Outro finished. Stream stopped cleanly.");
+        } else {
+            println!("\n[*] Stream stopped cleanly.");
+        }
         return Ok(0);
     }
     if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
-        return Ok(0);
+        return Ok(130);
     }
     Ok(exit_code)
 }
@@ -1514,6 +1739,22 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(buf.trim().to_string())
 }
 
+fn validate_wizard_target(server: &str, key: &str, label: &str) -> Result<()> {
+    let parsed = url::Url::parse(server.trim())
+        .map_err(|e| TuckError::Validation(format!("Invalid {label} server URL: {e}")))?;
+    if !matches!(parsed.scheme(), "rtmps" | "rtmp") || parsed.host_str().is_none() {
+        return Err(TuckError::Validation(format!(
+            "{label} server must be an rtmps:// or rtmp:// URL with a host"
+        )));
+    }
+    if !stream_key_regex().is_match(key.trim()) {
+        return Err(TuckError::Validation(format!(
+            "Invalid {label} stream key format (expected 8-256 safe characters)"
+        )));
+    }
+    Ok(())
+}
+
 fn run_init_wizard() -> Result<i32> {
     let dir = config_dir();
     fs::create_dir_all(&dir)
@@ -1535,6 +1776,7 @@ fn run_init_wizard() -> Result<i32> {
         }
         let key = prompt_line("Kick stream key: ")?;
         if !key.is_empty() {
+            validate_wizard_target(&srv, &key, "Kick")?;
             targets.push(serde_json::json!({ "name": "Kick", "server": srv, "key": key }));
         }
     }
@@ -1545,6 +1787,7 @@ fn run_init_wizard() -> Result<i32> {
         }
         let key = prompt_line("YouTube stream key: ")?;
         if !key.is_empty() {
+            validate_wizard_target(&srv, &key, "YouTube")?;
             targets.push(serde_json::json!({ "name": "YouTube", "server": srv, "key": key }));
         }
     }
@@ -1560,10 +1803,7 @@ fn run_init_wizard() -> Result<i32> {
     };
     let svc_text = serde_json::to_string_pretty(&svc_json)
         .map_err(|e| TuckError::Runtime(format!("JSON serialize failed: {e}")))?;
-    fs::write(&svc_path, svc_text)
-        .map_err(|e| TuckError::Runtime(format!("Failed writing {}: {e}", svc_path.display())))?;
-    fs::set_permissions(&svc_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", svc_path.display())))?;
+    write_private_file(&svc_path, svc_text.as_bytes())?;
     println!("[ok] Saved stream config (0600): {}", svc_path.display());
 
     let title = prompt_line("Bottom-bar display title (Enter for TUCKFEED): ")?;
@@ -1589,10 +1829,7 @@ fn run_init_wizard() -> Result<i32> {
         });
         let brand_text = serde_json::to_string_pretty(&brand_json)
             .map_err(|e| TuckError::Runtime(format!("JSON serialize failed: {e}")))?;
-        fs::write(&brand_path, brand_text)
-            .map_err(|e| TuckError::Runtime(format!("Failed writing {}: {e}", brand_path.display())))?;
-        fs::set_permissions(&brand_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", brand_path.display())))?;
+        write_private_file(&brand_path, brand_text.as_bytes())?;
         println!("[ok] Saved brand config (0600): {}", brand_path.display());
     }
 
@@ -1877,7 +2114,7 @@ mod tests {
             Some(slave),
             Arc::new(move |c| kc.lock().unwrap().push(c)),
         );
-        let msg = b"13cavxmrq";
+        let msg = b"\x1b[A\x1b[C\x1b[5~13cavxmrq";
         unsafe {
             libc::write(master, msg.as_ptr().cast(), msg.len());
         }
@@ -1906,7 +2143,8 @@ mod tests {
         let quit = Arc::new(AtomicBool::new(false));
         let skip = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        let errs = Mutex::new(Vec::new());
+        let cam_lost = Arc::new(AtomicBool::new(false));
+        let errs = Mutex::new(VecDeque::new());
 
         let opts = StreamOptions {
             config_path: PathBuf::from("/tmp/s.json"),
@@ -1977,6 +2215,7 @@ mod tests {
                     inspector: m_insp,
                     feeder: None,
                     cam_feeder: None,
+                    cam_lost: &cam_lost,
                     cam_available: false,
                     mic_available: false,
                     auto_clip_mgr: None,
@@ -2025,7 +2264,8 @@ mod tests {
         let quit = Arc::new(AtomicBool::new(false));
         let skip = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        let errs = Mutex::new(Vec::new());
+        let cam_lost = Arc::new(AtomicBool::new(false));
+        let errs = Mutex::new(VecDeque::new());
 
         let opts = StreamOptions {
             config_path: PathBuf::from("/tmp/s.json"),
@@ -2089,6 +2329,7 @@ mod tests {
                     inspector: m_insp,
                     feeder: None,
                     cam_feeder: None,
+                    cam_lost: &cam_lost,
                     cam_available: false,
                     mic_available: false,
                     auto_clip_mgr: None,
@@ -2158,7 +2399,8 @@ mod tests {
         let quit = Arc::new(AtomicBool::new(false));
         let skip = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        let errs = Mutex::new(Vec::new());
+        let cam_lost = Arc::new(AtomicBool::new(false));
+        let errs = Mutex::new(VecDeque::new());
 
         let sess_td = std::env::temp_dir().join(format!(
             "tuckfeed_perm_sess_{}",
@@ -2237,6 +2479,7 @@ mod tests {
                     inspector: m_insp,
                     feeder: None,
                     cam_feeder: None,
+                    cam_lost: &cam_lost,
                     cam_available: false,
                     mic_available: false,
                     auto_clip_mgr: None,
@@ -2309,7 +2552,8 @@ mod tests {
         let quit = Arc::new(AtomicBool::new(false));
         let skip = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        let errs = Mutex::new(Vec::new());
+        let cam_lost = Arc::new(AtomicBool::new(false));
+        let errs = Mutex::new(VecDeque::new());
 
         let opts = StreamOptions {
             config_path: PathBuf::from("/tmp/s.json"),
@@ -2374,6 +2618,7 @@ mod tests {
                     inspector: m_insp,
                     feeder: None,
                     cam_feeder: Some(cf_r),
+                    cam_lost: &cam_lost,
                     cam_available: true,
                     mic_available: true,
                     auto_clip_mgr: None,

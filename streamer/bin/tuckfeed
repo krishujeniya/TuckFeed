@@ -6,7 +6,7 @@ PROJECT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
 BIN="${PROJECT_DIR}/target/release/tuckfeed"
 
 if [[ ! -x "${BIN}" ]]; then
-    echo "[error] Missing release binary (${BIN}); run 'make build' inside ${PROJECT_DIR}" >&2
+    echo "[error] Missing release binary (${BIN}); run 'make build' inside the TuckFeed repo root" >&2
     exit 1
 fi
 

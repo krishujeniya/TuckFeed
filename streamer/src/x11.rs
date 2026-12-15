@@ -88,6 +88,23 @@ pub const APP_CATEGORY_MAP: &[(&str, &str)] = &[
     ("retroarch", "Game Window"),
 ];
 
+fn matches_class_token(tok: &str, needle: &str) -> bool {
+    if tok == needle {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    let nlen = needle.len();
+    for (idx, _) in tok.match_indices(needle) {
+        let left_ok = idx == 0 || matches!(bytes[idx - 1], b'-' | b'_' | b'.');
+        let right = idx + nlen;
+        let right_ok = right == bytes.len() || matches!(bytes[right], b'-' | b'_' | b'.');
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn classify_wm_class(wm_class: &str) -> (bool, &'static str) {
     let tokens: Vec<String> = wm_class
         .split('|')
@@ -97,7 +114,7 @@ pub fn classify_wm_class(wm_class: &str) -> (bool, &'static str) {
     let joined = tokens.join(" ");
     if TERMINAL_WM_CLASSES
         .iter()
-        .any(|t| joined.contains(t) || tokens.iter().any(|tok| tok == t))
+        .any(|t| tokens.iter().any(|tok| matches_class_token(tok, t)))
     {
         return (true, "Terminal");
     }
@@ -436,7 +453,9 @@ impl WindowInspector for X11Inspector {
         if active != 0
             && let Some(pos) = stack.iter().position(|&w| w == active) {
                 for &upper in &stack[pos + 1..] {
-                    windows_above_active.push(self.get_window_types(upper));
+                    if self.get_viewable_size(upper).0 {
+                        windows_above_active.push(self.get_window_types(upper));
+                    }
                     if terminal_windows.contains(&upper) {
                         terminal_above_active = true;
                     }
@@ -522,6 +541,9 @@ mod tests {
         assert_eq!(classify_wm_class("code|Code"), (false, "Code Editor"));
         assert_eq!(classify_wm_class("Thunar|Thunar"), (false, "File Manager"));
         assert_eq!(classify_wm_class("mystery-bin|App"), (false, "Desktop App"));
+        assert_eq!(classify_wm_class("bigfoot|BigfootApp"), (false, "Desktop App"));
+        assert_eq!(classify_wm_class("foot|Foot"), (true, "Terminal"));
+        assert_eq!(classify_wm_class("foot-server|Foot"), (true, "Terminal"));
     }
 
     #[test]

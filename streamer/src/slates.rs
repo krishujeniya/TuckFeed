@@ -697,6 +697,33 @@ fn save_rgba_png(img: &RgbaImage, path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn stamp_path_for(asset_path: &Path) -> PathBuf {
+    let mut os = asset_path.as_os_str().to_os_string();
+    os.push(".stamp");
+    PathBuf::from(os)
+}
+
+fn read_asset_stamp(asset_path: &Path) -> Option<String> {
+    fs::read_to_string(stamp_path_for(asset_path)).ok()
+}
+
+fn write_asset_stamp(asset_path: &Path, stamp: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let sp = stamp_path_for(asset_path);
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&sp)
+        .map_err(|e| TuckError::Runtime(format!("Failed writing stamp {}: {e}", sp.display())))?;
+    f.write_all(stamp.as_bytes())
+        .map_err(|e| TuckError::Runtime(format!("Failed writing stamp {}: {e}", sp.display())))?;
+    Ok(())
+}
+
 pub fn ensure_slate_image(
     kind: SlateKind,
     target_path: &Path,
@@ -705,26 +732,24 @@ pub fn ensure_slate_image(
     ad_dir: &Path,
 ) -> Result<PathBuf> {
     let (width, height) = parse_resolution(resolution)?;
+    let logo_candidate = ad_dir.join("logo.png");
+    let l_mt = if logo_candidate.exists() {
+        fs::metadata(&logo_candidate).map(|m| m.mtime()).unwrap_or(0)
+    } else {
+        0
+    };
+    let f_mt = resolve_display_font_path(ad_dir)
+        .and_then(|p| fs::metadata(&p).map(|m| m.mtime()).ok())
+        .unwrap_or(0);
+    let expected_stamp = format!("{width}x{height}|{}|{l_mt}|{f_mt}", ad_dir.display());
 
     if target_path.exists() {
         let resolved = verify_safe_regular_file(target_path, kind.as_str())?;
         if target_path != default_path {
             return Ok(resolved);
         }
-        let logo_candidate = ad_dir.join("logo.png");
-        let up_to_date = {
-            let r_mt = fs::metadata(&resolved).map(|m| m.mtime()).unwrap_or(0);
-            let l_mt = if logo_candidate.exists() {
-                fs::metadata(&logo_candidate).map(|m| m.mtime()).unwrap_or(0)
-            } else {
-                0
-            };
-            let f_mt = resolve_display_font_path(ad_dir)
-                .and_then(|p| fs::metadata(&p).map(|m| m.mtime()).ok())
-                .unwrap_or(0);
-            r_mt >= l_mt.max(f_mt)
-        };
-        if up_to_date
+        let stamp_matches = read_asset_stamp(&resolved).as_deref() == Some(expected_stamp.as_str());
+        if stamp_matches
             && let Ok(im) = image::open(&resolved) {
                 let rgb = im.to_rgb8();
                 if rgb.width() == width && rgb.height() == height && rgb.get_pixel(0, 0).0 == [0, 0, 0] {
@@ -811,6 +836,9 @@ pub fn ensure_slate_image(
     paste_rgba(&mut canvas, &title_shadow, tx, ty + shadow_dy);
     paste_rgba(&mut canvas, &title_layer, tx, ty);
     save_rgb_png(&canvas, target_path)?;
+    if target_path == default_path {
+        write_asset_stamp(target_path, &expected_stamp)?;
+    }
     Ok(target_path.to_path_buf())
 }
 
@@ -914,19 +942,30 @@ fn ensure_banner_assets(
     };
     let (width, height) = parse_resolution(resolution)?;
     let bar_h = banner_bar_height(height);
-    let mut src_mt = logo_file
+    let logo_mt = logo_file
         .as_ref()
         .and_then(|p| fs::metadata(p).map(|m| m.mtime()).ok())
-        .unwrap_or(0)
-        .max(brand.source_mtime);
-    if let Some(custom_font) = resolve_display_font_path(ad_dir) {
-        src_mt = src_mt.max(fs::metadata(&custom_font).map(|m| m.mtime()).unwrap_or(0));
-    }
+        .unwrap_or(0);
+    let font_mt = resolve_display_font_path(ad_dir)
+        .and_then(|p| fs::metadata(&p).map(|m| m.mtime()).ok())
+        .unwrap_or(0);
+    let soc_sig: Vec<String> = brand
+        .socials
+        .iter()
+        .map(|s| format!("{}:{}", s.platform, s.handle))
+        .collect();
+    let expected_stamp = format!(
+        "{width}x{bar_h}|{}|{:?}|{}|{logo_mt}|{font_mt}|{}|{}",
+        brand.title,
+        brand.accent_rgb,
+        soc_sig.join(","),
+        brand.source_mtime,
+        ad_dir.display(),
+    );
 
     if cam_frame_path.is_none() && bot_path.exists() {
         let r_bot = verify_safe_regular_file(bot_path, "bottom banner")?;
-        let bot_mt = fs::metadata(&r_bot).map(|m| m.mtime()).unwrap_or(0);
-        if bot_mt >= src_mt
+        if read_asset_stamp(&r_bot).as_deref() == Some(expected_stamp.as_str())
             && let Ok(io) = image::open(&r_bot)
         {
             let rgb = io.to_rgb8();
@@ -1124,6 +1163,9 @@ fn ensure_banner_assets(
         save_rgba_png(&frame_img, frame_path)?;
     }
     save_rgb_png(&bar, bot_path)?;
+    if cam_frame_path.is_none() {
+        write_asset_stamp(bot_path, &expected_stamp)?;
+    }
     Ok((bot_path.to_path_buf(), cam_slot))
 }
 
@@ -1211,6 +1253,35 @@ mod tests {
         assert_eq!((frm_im.width(), frm_im.height()), (288, 162));
         assert_eq!(frm_im.get_pixel(144, 81).0[3], 0, "center must be transparent");
         assert_eq!(frm_im.get_pixel(0, 0).0[3], 255, "outer corner must be opaque");
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn banner_stamp_invalidates_on_title_override_or_deleted_logo() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("tuckfeed_stamp_inv_{nanos}"));
+        let ad = td.join("ad");
+        fs::create_dir_all(&ad).unwrap();
+        let logo_path = ad.join("logo.png");
+        RgbaImage::from_pixel(120, 120, Rgba([0, 220, 255, 255])).save(&logo_path).unwrap();
+
+        let bot = td.join("bot.png");
+        let mut brand = BrandConfig {
+            title: "FIRST TITLE".into(),
+            ..Default::default()
+        };
+        ensure_banner_image(&bot, "1280x720", &ad, &brand).unwrap();
+        let bytes_v1 = fs::read(&bot).unwrap();
+
+        brand.title = "SECOND TITLE".into();
+        ensure_banner_image(&bot, "1280x720", &ad, &brand).unwrap();
+        let bytes_v2 = fs::read(&bot).unwrap();
+        assert_ne!(bytes_v1, bytes_v2, "title override must invalidate banner cache");
+
+        fs::remove_file(&logo_path).unwrap();
+        ensure_banner_image(&bot, "1280x720", &ad, &brand).unwrap();
+        let bytes_v3 = fs::read(&bot).unwrap();
+        assert_ne!(bytes_v2, bytes_v3, "deleted logo.png must invalidate banner cache");
         let _ = fs::remove_dir_all(&td);
     }
 }

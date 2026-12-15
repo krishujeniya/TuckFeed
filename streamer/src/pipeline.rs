@@ -307,6 +307,9 @@ pub struct FfmpegBuildInput<'a> {
     pub monitor_source: Option<&'a str>,
     pub mic_source: Option<&'a str>,
     pub pipe_path: Option<&'a Path>,
+    pub mobile_v_pipe: Option<&'a Path>,
+    pub mobile_a_pipe: Option<&'a Path>,
+    pub mobile_v_size: Option<&'a str>,
     pub video_sock: Option<&'a Path>,
     pub audio_sock: Option<&'a Path>,
     pub win_pipe: Option<&'a Path>,
@@ -321,16 +324,38 @@ pub struct FfmpegBuildInput<'a> {
     pub loglevel: &'a str,
 }
 
+pub fn mobile_feed_dimensions(opts: &StreamOptions) -> Result<(u32, u32)> {
+    let (rw, rh) = parse_resolution(&opts.resolution)?;
+    if opts.fit_mode == "contain" && opts.use_banners {
+        Ok((rw, rh - banner_bar_height(rh)))
+    } else {
+        Ok((rw, rh))
+    }
+}
+
 fn build_fit_chain(
     src_pad: &str,
     tag: &str,
     opts: &StreamOptions,
-    rw: u32,
-    rh: u32,
+    size: (u32, u32),
     banner_idx: Option<usize>,
     fg_fmt: &str,
+    pre_fitted_raw: bool,
 ) -> String {
+    let (rw, rh) = size;
     let fps = opts.fps;
+    if pre_fitted_raw {
+        if opts.fit_mode == "contain"
+            && let Some(bi) = banner_idx
+        {
+            return format!(
+                "[{src_pad}]fps={fps},format={fg_fmt}[_fg_{tag}];\
+                 [{bi}:v]format={fg_fmt},loop=loop=-1:size=1:start=0,fps={fps}[_bot_{tag}];\
+                 [_fg_{tag}][_bot_{tag}]vstack=inputs=2:shortest=1"
+            );
+        }
+        return format!("[{src_pad}]fps={fps},setsar=1");
+    }
     match opts.fit_mode.as_str() {
         "zoom" => format!(
             "[{src_pad}]fps={fps},scale={rw}:{rh}:force_original_aspect_ratio=increase,crop={rw}:{rh},setsar=1"
@@ -432,27 +457,64 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         cmd.extend(["-init_hw_device".into(), format!("qsv=qsv:{}", opts.vaapi_device.display())]);
     }
 
+    let mut next_idx = 1usize;
+    let mut pre_fitted_raw = false;
+    let mut raw_mobile_audio_ref: Option<String> = None;
+
     match opts.mode.as_str() {
         "pipe" => {
-            let p = pipe_path.ok_or_else(|| TuckError::Validation("pipe_path required when --mode=pipe".into()))?;
-            if use_vaapi_hw {
+            if let (Some(mv), Some(ma)) = (inp.mobile_v_pipe, inp.mobile_a_pipe) {
+                let (mw, mh) = mobile_feed_dimensions(opts)?;
+                let m_size = inp
+                    .mobile_v_size
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{mw}x{mh}"));
                 cmd.extend([
-                    "-hwaccel".into(),
-                    "vaapi".into(),
-                    "-hwaccel_device".into(),
-                    "va".into(),
+                    "-use_wallclock_as_timestamps".into(),
+                    "1".into(),
+                    "-f".into(),
+                    "rawvideo".into(),
+                    "-pixel_format".into(),
+                    "yuv420p".into(),
+                    "-video_size".into(),
+                    m_size,
+                    "-i".into(),
+                    mv.to_string_lossy().into_owned(),
+                    "-use_wallclock_as_timestamps".into(),
+                    "1".into(),
+                    "-f".into(),
+                    "s16le".into(),
+                    "-ar".into(),
+                    "48000".into(),
+                    "-ac".into(),
+                    "2".into(),
+                    "-i".into(),
+                    ma.to_string_lossy().into_owned(),
+                ]);
+                pre_fitted_raw = true;
+                raw_mobile_audio_ref = Some("1:a".to_string());
+                next_idx = 2;
+            } else {
+                let p = pipe_path.ok_or_else(|| TuckError::Validation("pipe_path required when --mode=pipe".into()))?;
+                if use_vaapi_hw {
+                    cmd.extend([
+                        "-hwaccel".into(),
+                        "vaapi".into(),
+                        "-hwaccel_device".into(),
+                        "va".into(),
+                    ]);
+                }
+                cmd.extend([
+                    "-probesize".into(),
+                    "524288".into(),
+                    "-analyzeduration".into(),
+                    "800000".into(),
+                    "-f".into(),
+                    "matroska".into(),
+                    "-i".into(),
+                    p.to_string_lossy().into_owned(),
                 ]);
             }
-            cmd.extend([
-                "-probesize".into(),
-                "524288".into(),
-                "-analyzeduration".into(),
-                "800000".into(),
-                "-f".into(),
-                "matroska".into(),
-                "-i".into(),
-                p.to_string_lossy().into_owned(),
-            ]);
         }
         "v4l2" => {
             let d = opts
@@ -483,18 +545,19 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         other => return Err(TuckError::Validation(format!("Unsupported mode: {other}"))),
     }
 
-    let mut next_idx = 1usize;
     let mut slate_idx = None;
     let mut intro_idx = None;
     let mut outro_idx = None;
     let mut win_idx = None;
 
     if opts.privacy_shield {
-        if video_sock.is_none() || audio_sock.is_none() {
+        let (Some(vs), Some(asock)) = (video_sock, audio_sock) else {
             return Err(TuckError::Validation(
                 "Privacy shield requires video_sock and audio_sock IPC paths".into(),
             ));
-        }
+        };
+        validate_tee_safe_path(vs)?;
+        validate_tee_safe_path(asock)?;
         cmd.extend([
             "-i".into(),
             opts.coming_soon_path.to_string_lossy().into_owned(),
@@ -618,7 +681,9 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         }
     }
 
-    let game_audio_ref = if opts.mode == "pipe" {
+    let game_audio_ref = if let Some(ma_ref) = raw_mobile_audio_ref {
+        ma_ref
+    } else if opts.mode == "pipe" {
         "0:a".to_string()
     } else {
         let mon = monitor_source
@@ -630,11 +695,13 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
     };
 
     let mut mic_idx = None;
-    if let Some(mic) = mic_source {
-        mic_idx = Some(next_idx);
-        cmd.extend(["-f".into(), "pulse".into(), "-i".into(), mic.to_string()]);
-    } else if opts.enable_mic {
-        return Err(TuckError::Validation("Mic enabled but no mic source provided".into()));
+    if opts.privacy_shield || opts.enable_mic {
+        if let Some(mic) = mic_source {
+            mic_idx = Some(next_idx);
+            cmd.extend(["-f".into(), "pulse".into(), "-i".into(), mic.to_string()]);
+        } else if opts.enable_mic {
+            return Err(TuckError::Validation("Mic enabled but no mic source provided".into()));
+        }
     }
 
     let mut has_live_cam = false;
@@ -642,13 +709,13 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         has_live_cam = true;
         let ci = cam_idx.unwrap();
         let (nocam_chain, cam_base_chain) = if opts.mode == "pipe" || opts.mode == "v4l2" {
-            let nocam_fit = build_fit_chain("_v0", "0", opts, rw, rh, banner_bot_idx, "nv12");
+            let nocam_fit = build_fit_chain("_v0", "0", opts, (rw, rh), banner_bot_idx, "nv12", pre_fitted_raw);
             let cam_banner = if bar_cam_slot.is_some() {
                 banner_bot_cam_idx
             } else {
                 banner_bot_idx
             };
-            let cam_fit = build_fit_chain("_v1", "1", opts, rw, rh, cam_banner, "yuv420p");
+            let cam_fit = build_fit_chain("_v1", "1", opts, (rw, rh), cam_banner, "yuv420p", pre_fitted_raw);
             (format!("{nocam_fit},format=nv12[live]"), format!("{cam_fit}[base_cam_src]"))
         } else {
             (
@@ -685,7 +752,7 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         format!("[0:v]split[_v0][_v1];{nocam_chain};{cam_base_chain};{cam_overlay}")
     } else if opts.mode == "pipe" || opts.mode == "v4l2" {
         let fg_fmt = if cam_idx.is_some() { "yuv420p" } else { "nv12" };
-        let fit_chain = build_fit_chain("0:v", "0", opts, rw, rh, banner_bot_idx, fg_fmt);
+        let fit_chain = build_fit_chain("0:v", "0", opts, (rw, rh), banner_bot_idx, fg_fmt, pre_fitted_raw);
         if let Some(ci) = cam_idx {
             if let Some(slot) = bar_cam_slot {
                 let bar_y = rh - banner_bar_height(rh) + slot.y;
@@ -732,20 +799,6 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         let ii = intro_idx.unwrap();
         let oi = outro_idx.unwrap();
         let vs = video_sock.unwrap();
-        let (init_map, init_vol) = if opts.intro_sec > 0.0 {
-            ("2", if opts.keep_audio_on_brb { "1" } else { "0" })
-        } else {
-            (
-                if start_live && has_live_cam && opts.enable_cam {
-                    "5"
-                } else if start_live {
-                    "0"
-                } else {
-                    "1"
-                },
-                if start_live || opts.keep_audio_on_brb { "1" } else { "0" },
-            )
-        };
         let slate_node = |idx: usize, lbl: &str| {
             format!(
                 "[{idx}:v]scale={rw}:{rh}:force_original_aspect_ratio=decrease,\
@@ -770,10 +823,28 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             select_inputs.push_str("[win]");
             n_inputs += 1;
         }
-        if has_live_cam {
+        let live_cam_slot_idx = if has_live_cam {
+            let idx = n_inputs;
             select_inputs.push_str("[live_cam]");
             n_inputs += 1;
-        }
+            Some(idx)
+        } else {
+            None
+        };
+        let (init_map, init_vol) = if opts.intro_sec > 0.0 {
+            ("2".to_string(), if opts.keep_audio_on_brb { "1" } else { "0" })
+        } else {
+            (
+                if start_live && opts.enable_cam && let Some(lc_idx) = live_cam_slot_idx {
+                    lc_idx.to_string()
+                } else if start_live {
+                    "0".to_string()
+                } else {
+                    "1".to_string()
+                },
+                if start_live || opts.keep_audio_on_brb { "1" } else { "0" },
+            )
+        };
         let vflt = format!(
             "{live_chain};{slates}{win_chain};{select_inputs}streamselect@privacy=inputs={n_inputs}:map={init_map},\
              zmq=b='ipc\\://{}',{v_out_op}[v]",
@@ -884,7 +955,14 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
     } else {
         let mut tee_branches: Vec<String> = targets
             .iter()
-            .map(|t| format!("[f=flv:onfail=ignore]{}", t.full_url()))
+            .enumerate()
+            .map(|(idx, t)| {
+                if idx == 0 {
+                    format!("[f=flv]{}", t.full_url())
+                } else {
+                    format!("[f=flv:onfail=ignore]{}", t.full_url())
+                }
+            })
             .collect();
         if let Some(sdir) = inp.session_dir {
             validate_tee_safe_path(sdir)?;
@@ -892,7 +970,7 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             let csv_path = sdir.join("segments.csv");
             let seg_pat = sdir.join("seg_%05d.ts");
             tee_branches.push(format!(
-                "[f=segment:segment_time={seg_sec}:segment_format=mpegts:segment_list={}:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]{}",
+                "[f=segment:segment_time={seg_sec}:segment_format=mpegts:reset_timestamps=1:segment_list={}:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]{}",
                 csv_path.display(),
                 seg_pat.display(),
             ));
@@ -1266,7 +1344,7 @@ pub unsafe fn apply_pdeathsig_pre_exec(cmd: &mut Command) {
 }
 
 pub fn default_lock_dir() -> PathBuf {
-    if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+    if let Some(runtime) = std::env::var("XDG_RUNTIME_DIR").ok().filter(|v| !v.is_empty()) {
         PathBuf::from(runtime).join("tuckfeed-lock")
     } else {
         home_dir().join(".local").join("share").join("tuckfeed-lock")
@@ -1408,6 +1486,9 @@ mod tests {
                 monitor_source: None,
                 mic_source: Some("alsa_input.pci-0000_02_00.6.pro-input-0"),
                 pipe_path: Some(Path::new("/run/user/1000/mobile.mkv")),
+                mobile_v_pipe: None,
+                mobile_a_pipe: None,
+                mobile_v_size: None,
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
@@ -1438,6 +1519,9 @@ mod tests {
                 monitor_source: None,
                 mic_source: Some("alsa_input.pci-0000_02_00.6.pro-input-0"),
                 pipe_path: Some(Path::new("/run/user/1000/mobile.mkv")),
+                mobile_v_pipe: None,
+                mobile_a_pipe: None,
+                mobile_v_size: None,
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
@@ -1455,7 +1539,8 @@ mod tests {
         .unwrap();
         let rec_joined = rec_cmd.join(" ");
         assert!(rec_joined.contains("-f tee"));
-        assert!(rec_joined.contains("[f=segment:segment_time=20:segment_format=mpegts:segment_list=/tmp/tuckfeed_sess_1/segments.csv:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]/tmp/tuckfeed_sess_1/seg_%05d.ts"));
+        assert!(rec_joined.contains("[f=segment:segment_time=20:segment_format=mpegts:reset_timestamps=1:segment_list=/tmp/tuckfeed_sess_1/segments.csv:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]/tmp/tuckfeed_sess_1/seg_%05d.ts"));
+        assert!(rec_joined.contains("[f=flv]rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_test_12345678|"));
 
         // Multi-target Kick + YouTube uses FFmpeg tee muxer + libx264 fallback
         let yt_target = StreamTarget {
@@ -1473,6 +1558,9 @@ mod tests {
                 monitor_source: None,
                 mic_source: Some("alsa_input.pci-0000_02_00.6.pro-input-0"),
                 pipe_path: Some(Path::new("/run/user/1000/mobile.mkv")),
+                mobile_v_pipe: None,
+                mobile_a_pipe: None,
+                mobile_v_size: None,
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
@@ -1491,7 +1579,7 @@ mod tests {
         let multi_joined = multi_cmd.join(" ");
         assert!(multi_joined.contains("-c:v libx264"));
         assert!(multi_joined.contains("-f tee"));
-        assert!(multi_joined.contains("[f=flv:onfail=ignore]rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_test_12345678|[f=flv:onfail=ignore]rtmps://a.rtmps.youtube.com:443/live2/yt_test_12345678"));
+        assert!(multi_joined.contains("[f=flv]rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_test_12345678|[f=flv:onfail=ignore]rtmps://a.rtmps.youtube.com:443/live2/yt_test_12345678"));
 
         let mut bad = opts;
         bad.bitrate_kbps = 9500;
@@ -1503,6 +1591,9 @@ mod tests {
                     monitor_source: None,
                     mic_source: Some("alsa_input.x"),
                     pipe_path: Some(Path::new("/tmp/m.mkv")),
+                    mobile_v_pipe: None,
+                    mobile_a_pipe: None,
+                    mobile_v_size: None,
                     video_sock: Some(Path::new("/tmp/v")),
                     audio_sock: Some(Path::new("/tmp/a")),
                     win_pipe: None,
@@ -1558,6 +1649,9 @@ mod tests {
                 monitor_source: None,
                 mic_source: None,
                 pipe_path: Some(Path::new("/run/user/1000/mobile.mkv")),
+                mobile_v_pipe: None,
+                mobile_a_pipe: None,
+                mobile_v_size: None,
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
@@ -1588,6 +1682,9 @@ mod tests {
                 monitor_source: None,
                 mic_source: None,
                 pipe_path: Some(Path::new("/run/user/1000/mobile.mkv")),
+                mobile_v_pipe: None,
+                mobile_a_pipe: None,
+                mobile_v_size: None,
                 video_sock: Some(Path::new("/run/user/1000/v.sock")),
                 audio_sock: Some(Path::new("/run/user/1000/a.sock")),
                 win_pipe: Some(Path::new("/run/user/1000/win.yuv")),
@@ -1604,5 +1701,102 @@ mod tests {
         )
         .unwrap();
         assert!(blur_cmd.join(" ").contains("overlay=W-w-16:H-h-16:shortest=1,format=nv12[live]"));
+    }
+
+    #[test]
+    fn no_privacy_shield_without_mic_never_mixes_detected_mic() {
+        let mut opts = dummy_opts();
+        opts.privacy_shield = false;
+        opts.enable_mic = false;
+        opts.enable_cam = false;
+        let target = StreamTarget {
+            name: "Kick".into(),
+            scheme: "rtmps".into(),
+            host: "fa723fc1b171.global-contribute.live-video.net".into(),
+            port: 443,
+            app_path: "/app".into(),
+            stream_key: "sk_test_12345678".into(),
+        };
+        let cmd = build_ffmpeg_command(
+            &opts,
+            std::slice::from_ref(&target),
+            &FfmpegBuildInput {
+                monitor_source: None,
+                mic_source: Some("alsa_input.pci-0000_02_00.6.pro-input-0"),
+                pipe_path: Some(Path::new("/tmp/m.mkv")),
+                mobile_v_pipe: None,
+                mobile_a_pipe: None,
+                mobile_v_size: None,
+                video_sock: None,
+                audio_sock: None,
+                win_pipe: None,
+                cam_pipe: None,
+                session_dir: None,
+                banner_bot_cam_path: None,
+                cam_slot: None,
+                cam_frame_path: None,
+                cam_capture_size: None,
+                ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
+                encoder: "libx264",
+                loglevel: "error",
+            },
+        )
+        .unwrap();
+        let joined = cmd.join(" ");
+        assert!(!joined.contains("alsa_input"));
+        assert!(!joined.contains("amix="));
+    }
+
+    #[test]
+    fn win_pipe_none_maps_live_cam_to_index_4_and_supports_mobile_raw_pipes() {
+        let mut opts = dummy_opts();
+        opts.enable_cam = true;
+        opts.enable_mic = false;
+        opts.hide_on_switch = false;
+        opts.intro_sec = 0.0;
+        opts.cam_pos = "bar".into();
+        let target = StreamTarget {
+            name: "Kick".into(),
+            scheme: "rtmps".into(),
+            host: "fa723fc1b171.global-contribute.live-video.net".into(),
+            port: 443,
+            app_path: "/app".into(),
+            stream_key: "sk_test_12345678".into(),
+        };
+        let slot = CamBarSlot {
+            x: 1130,
+            y: 16,
+            w: 288,
+            h: 162,
+        };
+        let cmd = build_ffmpeg_command(
+            &opts,
+            std::slice::from_ref(&target),
+            &FfmpegBuildInput {
+                monitor_source: None,
+                mic_source: None,
+                pipe_path: None,
+                mobile_v_pipe: Some(Path::new("/tmp/mobile_v.yuv")),
+                mobile_a_pipe: Some(Path::new("/tmp/mobile_a.pcm")),
+                mobile_v_size: Some("1920x886"),
+                video_sock: Some(Path::new("/tmp/v.sock")),
+                audio_sock: Some(Path::new("/tmp/a.sock")),
+                win_pipe: None,
+                cam_pipe: Some(Path::new("/tmp/cam.yuv")),
+                session_dir: None,
+                banner_bot_cam_path: Some(Path::new("/tmp/bcam.png")),
+                cam_slot: Some(slot),
+                cam_frame_path: Some(Path::new("/tmp/cfrm.png")),
+                cam_capture_size: None,
+                ffmpeg_bin: Path::new("/usr/bin/ffmpeg"),
+                encoder: "libx264",
+                loglevel: "error",
+            },
+        )
+        .unwrap();
+        let joined = cmd.join(" ");
+        assert!(joined.contains("streamselect@privacy=inputs=5:map=4"));
+        assert!(joined.contains("-video_size 1920x886 -i /tmp/mobile_v.yuv"));
+        assert!(joined.contains("-f s16le -ar 48000 -ac 2 -i /tmp/mobile_a.pcm"));
     }
 }

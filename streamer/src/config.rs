@@ -159,6 +159,14 @@ pub struct X11WindowSnapshot {
 
 pub fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn runtime_temp_base() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
 }
@@ -581,9 +589,10 @@ pub fn load_stream_targets(
     allow_hosts: &[String],
     allow_insecure_rtmp: bool,
 ) -> Result<Vec<StreamTarget>> {
-    let parent = config_path
-        .parent()
-        .ok_or_else(|| TuckError::Validation("Config path has no parent directory".into()))?;
+    let parent = match config_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     verify_private_path(parent, true)?;
     let safe_file = verify_private_path(config_path, false)?;
 
