@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from kick_clipper.models import SceneEvent, TimeInterval
 from kick_clipper.tuckfeed_watch import (
     compute_private_intervals,
@@ -71,3 +73,26 @@ def test_load_segments_and_events_from_tuckfeed_session(tmp_path: Path) -> None:
     assert segs[1].duration_sec == 20.0
     assert len(events) == 2
     assert find_latest_session_dir(tmp_path) == sess
+
+
+def test_load_events_and_segments_tolerate_torn_trailing_lines_and_xdg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    xdg = tmp_path / "xdg_data"
+    sess = xdg / "tuckfeed" / "sessions" / "session_20261215_090000_1"
+    sess.mkdir(parents=True)
+    (sess / "seg_00000.ts").write_bytes(b"ts0")
+    (sess / "segments.csv").write_text(
+        "seg_00000.ts,0.0,20.0\nseg_00001.ts,partial",
+        encoding="utf-8",
+    )
+    (sess / "events.jsonl").write_text(
+        '{"type":"stream_start","offset_sec":0.0,"ts_ms":1}\n{"type":"scene"',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg))
+
+    assert [s.filename for s in load_segments(sess)] == ["seg_00000.ts"]
+    assert len(load_events(sess)) == 1
+    assert find_latest_session_dir() == sess

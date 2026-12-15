@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from kick_clipper.display_signals import low_priority_preexec
 from kick_clipper.models import (
     KICK_CLIP_COOLDOWN_SEC,
     KICK_MAX_CLIP_SEC,
@@ -51,11 +52,14 @@ def parse_agy_output(raw_stdout: str) -> ClipVerdict:
         for key in ("structured_output", "result", "response", "data"):
             if key in payload and key not in ClipVerdict.model_fields:
                 inner = payload[key]
+                if inner is None or (isinstance(inner, str) and not inner.strip()):
+                    continue
                 if isinstance(inner, str):
                     payload = json.loads(inner)
-                elif isinstance(inner, dict):
+                    break
+                if isinstance(inner, dict):
                     payload = inner
-                break
+                    break
     return ClipVerdict.model_validate(payload)
 
 
@@ -147,6 +151,7 @@ def judge_candidate_with_agy(
         text=True,
         timeout=timeout_sec,
         check=False,
+        preexec_fn=low_priority_preexec,
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()[:300]

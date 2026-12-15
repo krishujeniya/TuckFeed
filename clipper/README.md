@@ -9,7 +9,7 @@ Real-time display-aware Kick livestream clipper for [`tuckfeed`](../streamer), p
    ```bash
    uv run kick-clipper watch
    ```
-   `kick-clipper watch` tails each completed 20s segment, scores display scene-change/motion (`scdet`) + audio loudness (`astats`) + `m` markers, asks `agy -p` to inspect the 1fps display contact sheet and preview video, cuts 10–180s `.mp4` clips locally, sends a desktop notification, and copies the Kick title to your clipboard.
+   `kick-clipper watch` tails each completed 20s segment, scores display scene-change/motion (`scdet`) + audio loudness (`astats`) + `m` markers, asks `agy -p` to inspect the `5x5` display contact sheet and `640p` preview video, cuts 10–180s `.mp4` clips locally, sends a desktop notification, and copies the Kick title to your clipboard.
 3. Publish queued clips on Kick:
    ```bash
    uv run kick-clipper next

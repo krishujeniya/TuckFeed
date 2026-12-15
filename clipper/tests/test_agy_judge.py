@@ -182,3 +182,20 @@ def test_agy_judge_negative_paths_and_response_string_fallback(
             preview_mp4=tmp_path / "p.mp4",
             workdir=tmp_path,
         )
+
+
+def test_parse_agy_output_skips_null_structured_output_and_uses_result() -> None:
+    inner = json.dumps(
+        {
+            "keep": True,
+            "start_offset_sec": 1.0,
+            "end_offset_sec": 22.0,
+            "kick_title": "Null Structured Output Fallback",
+            "hook_reason": "Valid JSON in result field",
+            "confidence": 0.9,
+        }
+    )
+    env = json.dumps({"status": "SUCCESS", "structured_output": None, "result": inner})
+    verdict = parse_agy_output(env)
+    assert verdict.keep is True
+    assert verdict.kick_title == "Null Structured Output Fallback"

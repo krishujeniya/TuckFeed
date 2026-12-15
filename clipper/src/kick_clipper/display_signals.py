@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,10 +47,37 @@ def resolve_ffmpeg_bin() -> str:
     found = shutil.which("ffmpeg")
     if found:
         return found
-    for cand in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+    for cand in (
+        "/usr/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/snap/ffmpeg-2404/current/usr/bin/ffmpeg",
+    ):
         if Path(cand).is_file():
             return cand
     return "ffmpeg"
+
+
+def _ffmpeg_env(ffmpeg_bin: str) -> dict[str, str]:
+    env = os.environ.copy()
+    if "/snap/ffmpeg-2404/" in ffmpeg_bin:
+        snap_root = "/snap/ffmpeg-2404/current"
+        ld_paths = [
+            f"{snap_root}/usr/lib",
+            f"{snap_root}/usr/lib/x86_64-linux-gnu",
+        ]
+        prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = ":".join(ld_paths + ([prev] if prev else []))
+    return env
+
+
+def _escape_filter_value(val: str) -> str:
+    return val.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
+def _normalize_pts(raw_pts: float, first_pts: float | None, base_start_sec: float) -> float:
+    if first_pts is not None and base_start_sec > 1.0 and first_pts >= base_start_sec - 2.0:
+        return max(0.0, raw_pts - first_pts)
+    return raw_pts
 
 
 def parse_scdet_output(text: str, base_start_sec: float) -> tuple[int, float, float, float]:
@@ -57,13 +85,17 @@ def parse_scdet_output(text: str, base_start_sec: float) -> tuple[int, float, fl
     scene_cuts = 0
     max_score = 0.0
     mafd_vals: list[float] = []
+    first_pts: float | None = None
     current_pts = 0.0
     peak_sec = base_start_sec
 
     for line in text.splitlines():
         pts_m = _PTS_TIME_RE.search(line)
         if pts_m:
-            current_pts = float(pts_m.group(1))
+            raw_pts = float(pts_m.group(1))
+            if first_pts is None:
+                first_pts = raw_pts
+            current_pts = _normalize_pts(raw_pts, first_pts, base_start_sec)
             continue
         mafd_m = _SCD_MAFD_RE.search(line)
         if mafd_m:
@@ -85,6 +117,7 @@ def parse_scdet_output(text: str, base_start_sec: float) -> tuple[int, float, fl
 def parse_astats_output(text: str, base_start_sec: float) -> tuple[float, float, float]:
     """Parse ffmpeg astats Overall.RMS_level output into (peak_db, mean_db, peak_sec)."""
     rms_vals: list[float] = []
+    first_pts: float | None = None
     current_pts = 0.0
     peak_db = -90.0
     peak_sec = base_start_sec
@@ -92,7 +125,10 @@ def parse_astats_output(text: str, base_start_sec: float) -> tuple[float, float,
     for line in text.splitlines():
         pts_m = _PTS_TIME_RE.search(line)
         if pts_m:
-            current_pts = float(pts_m.group(1))
+            raw_pts = float(pts_m.group(1))
+            if first_pts is None:
+                first_pts = raw_pts
+            current_pts = _normalize_pts(raw_pts, first_pts, base_start_sec)
             continue
         rms_m = _RMS_RE.search(line)
         if rms_m:
@@ -110,55 +146,58 @@ def parse_astats_output(text: str, base_start_sec: float) -> tuple[float, float,
     return peak_db, mean_db, peak_sec
 
 
+def low_priority_preexec() -> None:
+    """Lower CPU priority (nice 19) so clipping never starves live streaming."""
+    try:
+        os.nice(19)
+    except OSError:
+        pass
+
+
 def analyze_segment_signals(
     seg: SegmentRecord,
     ffmpeg_bin: str | None = None,
 ) -> SegmentSignal:
-    """Measure display scene-change activity and audio RMS loudness for one segment."""
+    """Single-pass low-RAM (-threads 1, 320px scdet + astats) signal measurement."""
     ff = ffmpeg_bin or resolve_ffmpeg_bin()
-    scd_proc = subprocess.run(
-        [
-            ff,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(seg.path),
-            "-vf",
-            "fps=4,scdet=threshold=8,metadata=print:file=-",
-            "-an",
-            "-f",
-            "null",
-            "-",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    cuts, max_scd, mean_mafd, peak_vis = parse_scdet_output(scd_proc.stdout, seg.start_sec)
-
-    aud_proc = subprocess.run(
-        [
-            ff,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(seg.path),
-            "-af",
-            "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
-            "-vn",
-            "-f",
-            "null",
-            "-",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    peak_rms, mean_rms, peak_aud = parse_astats_output(aud_proc.stdout, seg.start_sec)
+    ff_env = _ffmpeg_env(ff)
+    with tempfile.TemporaryDirectory(prefix="kc_sig_") as tmpdir:
+        scd_file = Path(tmpdir) / "scd.txt"
+        scd_escaped = _escape_filter_value(str(scd_file))
+        proc = subprocess.run(
+            [
+                ff,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-i",
+                str(seg.path),
+                "-threads",
+                "1",
+                "-vf",
+                f"fps=2,scale=320:-1,scdet=threshold=8,metadata=print:file={scd_escaped}",
+                "-af",
+                "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env=ff_env,
+            preexec_fn=low_priority_preexec,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg signal analysis failed (rc={proc.returncode}): {proc.stderr.strip()}"
+            )
+        scd_text = scd_file.read_text(encoding="utf-8") if scd_file.is_file() else ""
+    cuts, max_scd, mean_mafd, peak_vis = parse_scdet_output(scd_text, seg.start_sec)
+    peak_rms, mean_rms, peak_aud = parse_astats_output(proc.stdout, seg.start_sec)
 
     return SegmentSignal(
         filename=seg.filename,
@@ -266,8 +305,9 @@ def prepare_agy_artifacts(
     workdir: Path,
     ffmpeg_bin: str | None = None,
 ) -> tuple[Path, Path]:
-    """Create a 1fps visual contact-sheet JPEG and compact 480p preview MP4 for agy -p."""
+    """Create a 1fps visual contact-sheet JPEG and compact 640p preview MP4 for agy -p."""
     ff = ffmpeg_bin or resolve_ffmpeg_bin()
+    ff_env = _ffmpeg_env(ff)
     workdir.mkdir(parents=True, exist_ok=True)
     concat_file = write_concat_manifest(
         window.segment_paths,
@@ -282,7 +322,7 @@ def prepare_agy_artifacts(
     cols = 5
     frames = min(25, max(5, int(math.ceil(duration / 2.0))))
     rows = max(1, math.ceil(frames / cols))
-    fps_rate = max(0.25, round(frames / duration, 3))
+    fps_rate = max(0.05, round(frames / duration, 4))
 
     subprocess.run(
         [
@@ -297,12 +337,14 @@ def prepare_agy_artifacts(
             "0",
             "-i",
             str(concat_file),
+            "-threads",
+            "1",
             "-ss",
             f"{rel_start:.3f}",
             "-t",
             f"{duration:.3f}",
             "-vf",
-            f"fps={fps_rate},scale=384:-1,tile={cols}x{rows}",
+            f"fps={fps_rate},scale=320:-1,tile={cols}x{rows}",
             "-frames:v",
             "1",
             "-q:v",
@@ -311,6 +353,8 @@ def prepare_agy_artifacts(
         ],
         check=True,
         timeout=45,
+        env=ff_env,
+        preexec_fn=low_priority_preexec,
     )
 
     subprocess.run(
@@ -326,18 +370,20 @@ def prepare_agy_artifacts(
             "0",
             "-i",
             str(concat_file),
+            "-threads",
+            "2",
             "-ss",
             f"{rel_start:.3f}",
             "-t",
             f"{duration:.3f}",
             "-vf",
-            "scale=854:-2",
+            "scale=640:-2",
             "-c:v",
             "libx264",
             "-preset",
             "ultrafast",
             "-crf",
-            "28",
+            "29",
             "-c:a",
             "aac",
             "-b:a",
@@ -348,5 +394,7 @@ def prepare_agy_artifacts(
         ],
         check=True,
         timeout=60,
+        env=ff_env,
+        preexec_fn=low_priority_preexec,
     )
     return contact_sheet, preview_mp4

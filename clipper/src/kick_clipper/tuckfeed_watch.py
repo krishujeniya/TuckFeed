@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 
 from kick_clipper.models import PRIVATE_SCENES, SceneEvent, SegmentRecord, TimeInterval
@@ -21,11 +22,16 @@ def load_events(session_dir: Path) -> list[SceneEvent]:
     if not events_path.is_file():
         return []
     events: list[SceneEvent] = []
-    for raw in events_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        events.append(SceneEvent.model_validate_json(line))
+    lines = [
+        raw.strip() for raw in events_path.read_text(encoding="utf-8").splitlines() if raw.strip()
+    ]
+    for idx, line in enumerate(lines):
+        try:
+            events.append(SceneEvent.model_validate_json(line))
+        except ValueError:
+            if idx == len(lines) - 1:
+                break
+            raise
     events.sort(key=lambda e: e.offset_sec)
     return events
 
@@ -36,24 +42,30 @@ def load_segments(session_dir: Path) -> list[SegmentRecord]:
         return []
     records: list[SegmentRecord] = []
     with csv_path.open("r", encoding="utf-8", newline="") as handle:
-        for row in csv.reader(handle):
-            if len(row) < 3:
-                continue
+        rows = list(csv.reader(handle))
+    for idx, row in enumerate(rows):
+        if len(row) < 3:
+            continue
+        try:
             name = Path(row[0].strip()).name
             start_sec = max(0.0, float(row[1]))
             end_sec = float(row[2])
-            if end_sec <= start_sec:
-                continue
-            seg_path = session_dir / name
-            if seg_path.is_file():
-                records.append(
-                    SegmentRecord(
-                        filename=name,
-                        path=seg_path,
-                        start_sec=start_sec,
-                        end_sec=end_sec,
-                    )
+        except ValueError:
+            if idx == len(rows) - 1:
+                break
+            raise
+        if end_sec <= start_sec:
+            continue
+        seg_path = session_dir / name
+        if seg_path.is_file():
+            records.append(
+                SegmentRecord(
+                    filename=name,
+                    path=seg_path,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
                 )
+            )
     records.sort(key=lambda r: r.start_sec)
     return records
 
@@ -101,9 +113,10 @@ def compute_private_intervals(
             blocked.append(TimeInterval(start_sec=start, end_sec=end))
             active_private_start = None
 
-    if active_private_start is not None and stream_end_sec > active_private_start:
+    if active_private_start is not None and stream_end_sec >= active_private_start:
         start = max(0.0, active_private_start - padding_sec)
-        blocked.append(TimeInterval(start_sec=start, end_sec=stream_end_sec))
+        end = max(start + 0.01, stream_end_sec)
+        blocked.append(TimeInterval(start_sec=start, end_sec=end))
 
     return merge_intervals(blocked)
 
@@ -135,7 +148,12 @@ def extract_manual_marks(events: list[SceneEvent]) -> list[float]:
 
 
 def find_latest_session_dir(sessions_root: Path | None = None) -> Path | None:
-    root = sessions_root or (Path.home() / ".local" / "share" / "tuckfeed" / "sessions")
+    if sessions_root is not None:
+        root = sessions_root
+    else:
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        data_base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+        root = data_base / "tuckfeed" / "sessions"
     if not root.is_dir():
         return None
     candidates = [p for p in root.iterdir() if p.is_dir() and p.name.startswith("session_")]

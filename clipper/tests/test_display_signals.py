@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from kick_clipper.display_signals import (
     SegmentSignal,
     analyze_segment_signals,
@@ -14,7 +16,7 @@ from kick_clipper.display_signals import (
     prepare_agy_artifacts,
     resolve_ffmpeg_bin,
 )
-from kick_clipper.models import SegmentRecord, TimeInterval
+from kick_clipper.models import CandidateWindow, SegmentRecord, TimeInterval
 
 
 def _make_synthetic_ts(dest: Path, duration_sec: int = 12) -> Path:
@@ -206,3 +208,80 @@ def test_auto_agy_evaluates_active_segment_without_manual_mark_and_skips_dead_ai
         )
         is None
     )
+
+
+def test_parse_pts_normalizes_nonzero_initial_segment_pts() -> None:
+    scdet_legacy = (
+        "frame:0 pts:1800000 pts_time:20.0\n"
+        "lavfi.scd.mafd=1.2\n"
+        "lavfi.scd.score=2.0\n"
+        "frame:1 pts:2250000 pts_time:25.0\n"
+        "lavfi.scd.mafd=4.5\n"
+        "lavfi.scd.score=15.0\n"
+    )
+    cuts, max_scd, _, peak_vis = parse_scdet_output(scdet_legacy, base_start_sec=20.0)
+    assert cuts == 1
+    assert max_scd == 15.0
+    assert peak_vis == 25.0
+
+    astats_legacy = (
+        "frame:0 pts:1800000 pts_time:20.0\n"
+        "lavfi.astats.Overall.RMS_level=-30.0\n"
+        "frame:1 pts:2925000 pts_time:32.5\n"
+        "lavfi.astats.Overall.RMS_level=-11.0\n"
+    )
+    peak_db, _, peak_aud = parse_astats_output(astats_legacy, base_start_sec=20.0)
+    assert peak_db == -11.0
+    assert peak_aud == 32.5
+
+
+def test_analyze_segment_signals_raises_on_ffmpeg_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seg = SegmentRecord(
+        filename="seg_bad.ts",
+        path=tmp_path / "seg_bad.ts",
+        start_sec=0.0,
+        end_sec=20.0,
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="corrupt ts"),
+    )
+    with pytest.raises(RuntimeError, match="signal analysis failed"):
+        analyze_segment_signals(seg)
+
+
+def test_prepare_agy_artifacts_long_window_avoids_025_floor_and_places_threads_after_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    seg_path = tmp_path / "seg_00000.ts"
+    seg_path.write_bytes(b"ts")
+    win = CandidateWindow(
+        window_id="win_0_140",
+        start_sec=0.0,
+        end_sec=140.0,
+        score=0.9,
+        triggers=["manual_mark"],
+        segment_paths=[seg_path],
+        segment_base_sec=0.0,
+        has_manual_mark=True,
+        scene_cuts=3,
+        peak_rms_db=-14.0,
+    )
+    prepare_agy_artifacts(win, tmp_path / "work")
+    assert len(cmds) == 2
+    for cmd in cmds:
+        assert cmd.index("-threads") > cmd.index("-i")
+    vf_val = cmds[0][cmds[0].index("-vf") + 1]
+    assert "fps=0.1786" in vf_val

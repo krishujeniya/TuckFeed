@@ -10,9 +10,9 @@ import os
 import secrets
 import threading
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 
@@ -60,7 +60,9 @@ def build_authorize_url(
 
 
 def default_config_dir() -> Path:
-    return Path.home() / ".config" / "kick-clipper"
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg_cfg) if xdg_cfg else (Path.home() / ".config")
+    return base / "kick-clipper"
 
 
 def default_token_path() -> Path:
@@ -73,8 +75,24 @@ def default_app_config_path() -> Path:
 
 def _write_private_json(payload: dict, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.parent.is_symlink():
+        raise ValueError(f"Refusing to write into symlink directory: {dest.parent}")
     os.chmod(dest.parent, 0o700)
-    dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    if dest.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink file: {dest}")
+    tmp_path = dest.parent / f".{dest.name}.tmp.{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     os.chmod(dest, 0o600)
     return dest
 
@@ -127,11 +145,18 @@ def align_vod_offset(
     try:
         tf_dt = datetime.fromisoformat(tuckfeed_started_iso.replace("Z", "+00:00"))
         kick_dt = datetime.fromisoformat(kick_stream_start_iso.replace("Z", "+00:00"))
+        if tf_dt.tzinfo is None:
+            tf_dt = tf_dt.replace(tzinfo=UTC)
+        if kick_dt.tzinfo is None:
+            kick_dt = kick_dt.replace(tzinfo=UTC)
     except ValueError:
         return max(0.0, tuckfeed_offset_sec)
     if kick_dt.year <= 1:
         return max(0.0, tuckfeed_offset_sec)
-    delta = (tf_dt - kick_dt).total_seconds()
+    try:
+        delta = (tf_dt - kick_dt).total_seconds()
+    except TypeError:
+        return max(0.0, tuckfeed_offset_sec)
     if abs(delta) > 86_400:
         return max(0.0, tuckfeed_offset_sec)
     return max(0.0, tuckfeed_offset_sec + delta)
@@ -143,7 +168,7 @@ def capture_localhost_callback(
 ) -> str | None:
     """Listen briefly on localhost:<port> to capture Kick's OAuth redirect automatically."""
     parsed = urlparse(redirect_uri)
-    if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1"}:
+    if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
         return None
     port = parsed.port or 80
     expected_path = parsed.path or "/"
@@ -158,20 +183,41 @@ def capture_localhost_callback(
                 self.end_headers()
                 return
             captured["query"] = req.query
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(
-                b"<html><body><h2>Kick authorization received.</h2>"
-                b"<p>You can close this tab and return to kick-clipper.</p></body></html>"
-            )
+            params = parse_qs(req.query)
+            if "error" in params:
+                self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(
+                    b"<html><body><h2>Kick authorization declined.</h2>"
+                    b"<p>Return to kick-clipper to view details.</p></body></html>"
+                )
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(
+                    b"<html><body><h2>Kick authorization received.</h2>"
+                    b"<p>You can close this tab and return to kick-clipper.</p></body></html>"
+                )
             done.set()
 
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
+    bind_host = "127.0.0.1"
+    server_cls: type[http.server.HTTPServer] = http.server.HTTPServer
+    if parsed.hostname == "::1":
+        import socket
+
+        class _HTTPServerV6(http.server.HTTPServer):
+            address_family = socket.AF_INET6
+
+        server_cls = _HTTPServerV6
+        bind_host = "::1"
+
     try:
-        server = http.server.HTTPServer(("127.0.0.1", port), _Handler)
+        server = server_cls((bind_host, port), _Handler)
     except OSError:
         return None
 
@@ -181,11 +227,16 @@ def capture_localhost_callback(
     )
     thread.start()
     done.wait(timeout=timeout_sec)
+    done.set()
+    thread.join(timeout=2.0)
     server.server_close()
     query = captured.get("query")
     if not query:
         return None
-    return f"{redirect_uri}?{query}"
+    merged_params = parse_qsl(parsed.query, keep_blank_values=True) + parse_qsl(
+        query, keep_blank_values=True
+    )
+    return urlunparse(parsed._replace(query=urlencode(merged_params)))
 
 
 def _serve_until_done(
@@ -208,6 +259,11 @@ def extract_oauth_code(callback_url_or_query: str, expected_state: str) -> str:
     parsed = urlparse(callback_url_or_query)
     raw_query = parsed.query if parsed.scheme else callback_url_or_query.lstrip("?")
     params = parse_qs(raw_query)
+    err = params.get("error", [""])[0]
+    if err:
+        desc = params.get("error_description", [""])[0]
+        detail = f" ({desc})" if desc else ""
+        raise ValueError(f"OAuth authorization failed: {err}{detail}")
     if params.get("state", [""])[0] != expected_state:
         raise ValueError("OAuth state mismatch")
     code = params.get("code", [""])[0]
@@ -281,6 +337,8 @@ class KickApiClient:
         )
         resp.raise_for_status()
         tokens = resp.json()
+        if not tokens.get("refresh_token"):
+            tokens["refresh_token"] = refresh_token
         self.access_token = tokens.get("access_token")
         return tokens
 

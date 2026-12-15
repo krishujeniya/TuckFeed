@@ -261,3 +261,35 @@ def test_save_and_load_app_config_sets_private_permissions(
     assert loaded is not None
     assert loaded["client_id"] == "cid_test"
     assert loaded["channel_slug"] == "krish"
+
+
+def test_extract_oauth_code_reports_oauth_error_and_align_handles_naive_iso() -> None:
+    with pytest.raises(ValueError, match="OAuth authorization failed: access_denied"):
+        extract_oauth_code(
+            "http://localhost:8765/callback?error=access_denied&error_description=User+denied",
+            "expected_st",
+        )
+    assert align_vod_offset(30.0, "2026-12-15T10:01:00", "2026-12-15T10:00:00Z") == 90.0
+
+
+def test_publisher_escapes_markdown_cells_and_locks_queue(tmp_path: Path) -> None:
+    out_dir = tmp_path / "clips"
+    pub = LocalQueuePublisher(out_dir, notify=False, clipboard=False)
+    cue = KickClipCue(
+        clip_id="clip_0_15",
+        start_sec=0.0,
+        end_sec=15.0,
+        duration_sec=15.0,
+        title="Insane | Clutch\nPlay",
+        hook_reason="Loud | Call\nWin",
+        confidence=0.9,
+        triggers=["manual_mark"],
+        kick_vod_timestamp="00:00:00",
+        kick_vod_end_timestamp="00:00:15",
+        local_mp4_path=out_dir / "clip_0_15.mp4",
+    )
+    pub.publish_cue(cue)
+    guide = (out_dir / "publish_guide.md").read_text(encoding="utf-8")
+    assert "Insane \\| Clutch Play" in guide
+    assert "Loud \\| Call Win" in guide
+    assert len(load_queue(out_dir / "publish_queue.json")) == 1

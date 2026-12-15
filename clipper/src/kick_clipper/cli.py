@@ -6,6 +6,7 @@ import os
 import secrets
 import time
 import webbrowser
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
@@ -33,6 +34,7 @@ from kick_clipper.kick_api import (
 )
 from kick_clipper.models import (
     KICK_CLIP_COOLDOWN_SEC,
+    KICK_MIN_CLIP_SEC,
     CueStatus,
     KickClipCue,
     SegmentRecord,
@@ -61,18 +63,65 @@ app = typer.Typer(
 console = Console()
 
 
+def _load_dotenv_defaults() -> None:
+    """Populate unset env vars from local .env files without overriding explicit env."""
+    candidates = [
+        Path.cwd() / ".env",
+        Path(__file__).resolve().parents[2] / ".env",
+    ]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip("\"'")
+                if key:
+                    os.environ.setdefault(key, val)
+        except OSError:
+            continue
+
+
 def _resolve_session_and_out(
     session_dir: Path | None,
     output_dir: Path | None,
 ) -> tuple[Path, Path]:
+    _load_dotenv_defaults()
     sess = session_dir or find_latest_session_dir()
     if sess is None or not sess.is_dir():
         raise typer.BadParameter(
             "No TuckFeed session directory found. "
             "Start `tuckfeed --record-session` or pass --session-dir."
         )
-    out = output_dir or (sess / "clips_output")
+    env_out = os.environ.get("KICK_CLIPPER_OUTPUT_DIR", "").strip()
+    out = output_dir or (Path(env_out).expanduser() if env_out else (sess / "clips_output"))
     return sess, out
+
+
+def _with_kick_refresh[T](fn: Callable[[KickApiClient], T]) -> T:
+    app_cfg = load_app_config() or {}
+    tokens = load_tokens() or {}
+    access = tokens.get("access_token")
+    if not access:
+        raise RuntimeError("Missing Kick access token")
+    with KickApiClient(access_token=access) as api:
+        try:
+            return fn(api)
+        except Exception:
+            refresh = tokens.get("refresh_token")
+            cid = os.environ.get("KICK_CLIENT_ID") or app_cfg.get("client_id")
+            csec = os.environ.get("KICK_CLIENT_SECRET") or app_cfg.get("client_secret")
+            if not (refresh and cid and csec):
+                raise
+            refreshed = api.refresh_access_token(cid, csec, refresh)
+            save_tokens(refreshed)
+            return fn(api)
 
 
 def _lookup_kick_stream_start(channel: str | None) -> tuple[str | None, int | None]:
@@ -84,19 +133,8 @@ def _lookup_kick_stream_start(channel: str | None) -> tuple[str | None, int | No
     if not slug or not tokens or not tokens.get("access_token"):
         return None, None
     try:
-        with KickApiClient(access_token=tokens["access_token"]) as api:
-            try:
-                state = api.get_channel(slug)
-            except Exception:
-                refresh = tokens.get("refresh_token")
-                cid = os.environ.get("KICK_CLIENT_ID") or app_cfg.get("client_id")
-                csec = os.environ.get("KICK_CLIENT_SECRET") or app_cfg.get("client_secret")
-                if not (refresh and cid and csec):
-                    raise
-                refreshed = api.refresh_access_token(cid, csec, refresh)
-                save_tokens(refreshed)
-                state = api.get_channel(slug)
-            return state.start_time, state.broadcaster_user_id
+        state = _with_kick_refresh(lambda api: api.get_channel(slug))
+        return state.start_time, state.broadcaster_user_id
     except Exception as exc:  # noqa: BLE001
         console.print(f"[yellow][warn] Kick channel lookup skipped: {exc}[/yellow]")
         return None, None
@@ -121,13 +159,16 @@ def _process_segment_batch(
     blocked = compute_private_intervals(events, stream_end_sec=seg.end_sec + 2.0)
     marks = extract_manual_marks(events)
 
+    if (
+        last_approved_end is not None
+        and seg.end_sec < last_approved_end + KICK_CLIP_COOLDOWN_SEC + KICK_MIN_CLIP_SEC
+    ):
+        return last_approved_end, baseline_rms_db
+
     signal = analyze_segment_signals(seg)
     next_baseline = baseline_rms_db
     if signal.mean_rms_db > -80.0:
         next_baseline = round(0.7 * baseline_rms_db + 0.3 * signal.mean_rms_db, 2)
-
-    if last_approved_end is not None and seg.end_sec < last_approved_end + KICK_CLIP_COOLDOWN_SEC:
-        return last_approved_end, next_baseline
 
     recent = [s for s in all_segments if s.end_sec <= seg.end_sec][-3:]
     candidate = build_candidate_window(
@@ -140,10 +181,25 @@ def _process_segment_batch(
     )
     if candidate is None:
         return last_approved_end, next_baseline
+    if (
+        last_approved_end is not None
+        and candidate.end_sec - KICK_MIN_CLIP_SEC < last_approved_end + KICK_CLIP_COOLDOWN_SEC
+    ):
+        return last_approved_end, next_baseline
 
     workdir = output_dir / ".work"
     contact_sheet, preview_mp4 = prepare_agy_artifacts(candidate, workdir)
-    verdict = judge_candidate_with_agy(candidate, contact_sheet, preview_mp4, workdir, model=model)
+    try:
+        verdict = judge_candidate_with_agy(
+            candidate, contact_sheet, preview_mp4, workdir, model=model
+        )
+    finally:
+        for stale in (
+            contact_sheet,
+            preview_mp4,
+            workdir / f"{candidate.window_id}.ffconcat",
+        ):
+            stale.unlink(missing_ok=True)
     bounds = clamp_clip_bounds(verdict, candidate, last_approved_end)
     if bounds is None:
         console.print(f"[dim][-] Skipped {candidate.window_id}: {verdict.hook_reason}[/dim]")
@@ -151,9 +207,14 @@ def _process_segment_batch(
 
     start_sec, end_sec = bounds
     clip_id = f"clip_{int(start_sec)}_{int(end_sec)}"
-    mp4_path = cut_final_mp4(
-        all_segments, start_sec, end_sec, output_dir / f"{clip_id}.mp4", workdir
-    )
+    try:
+        mp4_path = cut_final_mp4(
+            all_segments, start_sec, end_sec, output_dir / f"{clip_id}.mp4", workdir
+        )
+    finally:
+        (workdir / f"cut_{output_dir.name}_{clip_id}.ffconcat").unlink(missing_ok=True)
+        for leftover in workdir.glob("cut_*.ffconcat"):
+            leftover.unlink(missing_ok=True)
 
     vod_start = align_vod_offset(start_sec, meta.get("started_iso"), kick_start_iso)
     vod_end = align_vod_offset(end_sec, meta.get("started_iso"), kick_start_iso)
@@ -177,17 +238,11 @@ def _process_segment_batch(
     )
 
     if announce_chat and broadcaster_id is not None:
-        tokens = load_tokens() or {}
-        if tokens.get("access_token"):
-            try:
-                with KickApiClient(access_token=tokens["access_token"]) as api:
-                    msg = (
-                        f'[Clip Ready] "{cue.title}" @ '
-                        f"{cue.kick_vod_timestamp} ({cue.duration_sec:.0f}s)"
-                    )
-                    api.send_chat_message(broadcaster_id, msg)
-            except Exception as exc:  # noqa: BLE001
-                console.print(f"[yellow][warn] Chat announce failed: {exc}[/yellow]")
+        try:
+            msg = f'[Clip Ready] "{cue.title}" @ {cue.kick_vod_timestamp} ({cue.duration_sec:.0f}s)'
+            _with_kick_refresh(lambda api: api.send_chat_message(broadcaster_id, msg))
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[yellow][warn] Chat announce failed: {exc}[/yellow]")
 
     return end_sec, next_baseline
 
@@ -228,9 +283,18 @@ def watch(
     baseline_rms_db = -28.0
 
     console.print(f"[cyan][*] Watching live TuckFeed session:[/cyan] {sess}")
+    last_kick_poll = time.monotonic()
     try:
         while True:
-            segments = load_segments(sess)
+            if kick_start is None and (time.monotonic() - last_kick_poll) >= 30.0:
+                kick_start, broadcaster_id = _lookup_kick_stream_start(channel)
+                last_kick_poll = time.monotonic()
+            try:
+                segments = load_segments(sess)
+            except Exception as exc:  # noqa: BLE001
+                console.print(f"[yellow][warn] Transient segments read error: {exc}[/yellow]")
+                time.sleep(poll_sec)
+                continue
             for seg in segments:
                 if seg.filename in seen:
                     continue
@@ -253,12 +317,15 @@ def watch(
                 except Exception as exc:  # noqa: BLE001
                     console.print(f"[red][err] {seg.filename}: {exc}[/red]")
 
-            events = load_events(sess)
-            if any(ev.type == "stream_stop" for ev in events):
-                remaining = [s for s in load_segments(sess) if s.filename not in seen]
-                if not remaining:
-                    console.print("[cyan][*] Stream stopped and all segments processed.[/cyan]")
-                    break
+            try:
+                events = load_events(sess)
+                if any(ev.type == "stream_stop" for ev in events):
+                    remaining = [s for s in load_segments(sess) if s.filename not in seen]
+                    if not remaining:
+                        console.print("[cyan][*] Stream stopped and all segments processed.[/cyan]")
+                        break
+            except Exception as exc:  # noqa: BLE001
+                console.print(f"[yellow][warn] Transient events read error: {exc}[/yellow]")
             time.sleep(poll_sec)
     except KeyboardInterrupt:
         console.print("\n[*] Stopped live watcher.")
@@ -293,20 +360,23 @@ def process(
     last_approved_end: float | None = None
     baseline_rms_db = -28.0
     for seg in segments:
-        last_approved_end, baseline_rms_db = _process_segment_batch(
-            seg=seg,
-            all_segments=segments,
-            session_dir=sess,
-            output_dir=out,
-            kick_start_iso=kick_start,
-            broadcaster_id=broadcaster_id,
-            announce_chat=False,
-            model=model,
-            last_approved_end=last_approved_end,
-            baseline_rms_db=baseline_rms_db,
-            publisher=publisher,
-            auto_agy=not triggers_only,
-        )
+        try:
+            last_approved_end, baseline_rms_db = _process_segment_batch(
+                seg=seg,
+                all_segments=segments,
+                session_dir=sess,
+                output_dir=out,
+                kick_start_iso=kick_start,
+                broadcaster_id=broadcaster_id,
+                announce_chat=False,
+                model=model,
+                last_approved_end=last_approved_end,
+                baseline_rms_db=baseline_rms_db,
+                publisher=publisher,
+                auto_agy=not triggers_only,
+            )
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[red][err] {seg.filename}: {exc}[/red]")
     console.print(f"[green][ok] Publish queue saved:[/green] {out / 'publish_guide.md'}")
 
 
@@ -363,24 +433,37 @@ def auth(
         typer.Option(envvar="KICK_CLIENT_SECRET", help="Kick App Client Secret."),
     ] = None,
     redirect_uri: Annotated[str | None, typer.Option(envvar="KICK_REDIRECT_URI")] = None,
+    channel: Annotated[
+        str | None,
+        typer.Option(envvar="KICK_CHANNEL_SLUG", help="Kick channel slug for live lookup."),
+    ] = None,
     manual: Annotated[
         bool,
         typer.Option(help="Paste redirected callback URL manually instead of listening locally."),
     ] = False,
 ) -> None:
     """Authenticate with Kick Official Public API (OAuth 2.1 PKCE)."""
+    _load_dotenv_defaults()
     app_cfg = load_app_config() or {}
-    cid = (client_id or app_cfg.get("client_id") or "").strip()
+    cid = (client_id or os.environ.get("KICK_CLIENT_ID") or app_cfg.get("client_id") or "").strip()
     if not cid:
         cid = typer.prompt("Kick App Client ID").strip()
-    csec = (client_secret or app_cfg.get("client_secret") or "").strip()
+    csec = (
+        client_secret or os.environ.get("KICK_CLIENT_SECRET") or app_cfg.get("client_secret") or ""
+    ).strip()
     if not csec:
         csec = typer.prompt("Kick App Client Secret", hide_input=True).strip()
     redir = (
-        redirect_uri or app_cfg.get("redirect_uri") or "http://localhost:8765/callback"
+        redirect_uri
+        or os.environ.get("KICK_REDIRECT_URI")
+        or app_cfg.get("redirect_uri")
+        or "http://localhost:8765/callback"
     ).strip()
+    slug = (
+        channel or os.environ.get("KICK_CHANNEL_SLUG") or app_cfg.get("channel_slug") or ""
+    ).strip() or None
 
-    save_app_config(cid, csec, redir, channel_slug=app_cfg.get("channel_slug"))
+    save_app_config(cid, csec, redir, channel_slug=slug)
 
     verifier, challenge = generate_pkce_pair()
     state = secrets.token_urlsafe(24)
@@ -412,12 +495,12 @@ def status(
     channel: Annotated[str, typer.Argument(help="Kick channel slug to query.")],
 ) -> None:
     """Check Kick channel live status and stream start_time using official API."""
+    _load_dotenv_defaults()
     tokens = load_tokens()
     if not tokens or not tokens.get("access_token"):
         console.print("[red]Not authenticated. Run `kick-clipper auth` first.[/red]")
         raise typer.Exit(code=1)
-    with KickApiClient(access_token=tokens["access_token"]) as api:
-        state = api.get_channel(channel)
+    state = _with_kick_refresh(lambda api: api.get_channel(channel))
     console.print(
         f"Channel: [bold]{state.slug}[/bold] | Live: {state.is_live} | "
         f"Start: {state.start_time or '-'} | Title: {state.stream_title}"
