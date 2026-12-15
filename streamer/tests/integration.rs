@@ -175,9 +175,11 @@ fn integration_full_command_generation_and_privacy_isolation() {
 #[test]
 fn real_ffmpeg_tee_produces_live_segments_and_csv() {
     let ff = tuckfeed::config::resolve_ffmpeg_bin();
-    if !ff.exists() {
-        return;
-    }
+    assert!(
+        ff.exists(),
+        "ffmpeg binary not found at {}; install ffmpeg or set TUCKFEED_FFMPEG",
+        ff.display()
+    );
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let td = std::env::temp_dir().join(format!("tuckfeed_ff_tee_{nanos}"));
     let sess = tuckfeed::config::prepare_session_dir(&td, UNIX_EPOCH, 99).unwrap();

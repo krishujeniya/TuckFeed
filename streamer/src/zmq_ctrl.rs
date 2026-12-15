@@ -89,6 +89,14 @@ struct ZmqState {
 
 unsafe impl Send for ZmqState {}
 
+fn parse_zmq_reply(n: libc::c_int, buf: &[u8]) -> bool {
+    if n <= 0 {
+        return false;
+    }
+    let used = (n as usize).min(buf.len());
+    buf[..used].starts_with(b"0")
+}
+
 impl ZmqState {
     fn connect_sock(api: &ZmqApi, ctx: *mut c_void, path: &Path) -> Result<*mut c_void> {
         let sock = unsafe { (api.socket)(ctx, 3) }; // ZMQ_REQ
@@ -154,11 +162,8 @@ impl ZmqState {
             if sent >= 0 {
                 let mut buf = [0u8; 128];
                 let n = unsafe { (self.api.recv)(active_sock, buf.as_mut_ptr().cast(), buf.len(), 0) };
-                if n > 0 {
-                    let used = (n as usize).min(buf.len());
-                    if buf[..used].starts_with(b"0") {
-                        return true;
-                    }
+                if parse_zmq_reply(n, &buf) {
+                    return true;
                 }
             }
             if attempt == 0 {
@@ -274,5 +279,13 @@ mod tests {
             "/nonexistent/libzmq.so.5",
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn parses_truncated_and_error_zmq_replies_safely() {
+        assert!(!parse_zmq_reply(-1, &[0; 4]));
+        assert!(!parse_zmq_reply(0, &[0; 4]));
+        assert!(parse_zmq_reply(512, b"0 Success")); // > buf.len() clamped safely
+        assert!(!parse_zmq_reply(8, b"22 EINVAL"));
     }
 }

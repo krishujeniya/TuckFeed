@@ -57,10 +57,17 @@ fn read_exact_interruptible(
     true
 }
 
-fn write_frame_interruptible(fd: i32, frame: &[u8], stopping: &AtomicBool) -> bool {
+fn write_frame_interruptible(
+    fd: i32,
+    frame: &[u8],
+    stopping: &AtomicBool,
+    extra_stop: Option<&AtomicBool>,
+) -> bool {
     let mut sent = 0usize;
     while sent < frame.len() {
-        if stopping.load(Ordering::Relaxed) {
+        if stopping.load(Ordering::Relaxed)
+            || extra_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+        {
             return false;
         }
         let mut wfds: libc::fd_set = unsafe { std::mem::zeroed() };
@@ -202,7 +209,12 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
             let Ok(cpath) = CString::new(pipe_path.to_string_lossy().as_bytes()) else {
                 return;
             };
-            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+            let fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+                )
+            };
             if fd < 0 {
                 return;
             }
@@ -223,7 +235,7 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
                 }
 
                 let Some(active_target) = target else {
-                    if !write_frame_interruptible(fd, &black, &stop_clone) {
+                    if !write_frame_interruptible(fd, &black, &stop_clone, None) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(75));
@@ -239,14 +251,24 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
                     if let Some(mut old_c) = active_child.take() {
                         terminate_child(&mut old_c, label);
                     }
+                    if gen_clone.load(Ordering::Acquire) != gen_id {
+                        continue;
+                    }
                     let spawned = spawn_fn(&active_target);
                     if spawned.is_none() {
-                        let mut st = sh_clone.lock().unwrap();
-                        if st.target.as_ref() == Some(&active_target) {
-                            st.target = None;
-                            gen_clone.fetch_add(1, Ordering::Release);
-                        }
-                        if let Some(cb) = &on_lost {
+                        let lost_active = {
+                            let mut st = sh_clone.lock().unwrap();
+                            if st.target.as_ref() == Some(&active_target) {
+                                st.target = None;
+                                gen_clone.fetch_add(1, Ordering::Release);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if lost_active
+                            && let Some(cb) = &on_lost
+                        {
                             cb();
                         }
                         continue;
@@ -271,19 +293,26 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
                 if !ok_read {
                     terminate_child(&mut child, label);
                     if !stop_clone.load(Ordering::Relaxed) && gen_clone.load(Ordering::Acquire) == gen_id {
-                        let _ = write_frame_interruptible(fd, &black, &stop_clone);
+                        let _ = write_frame_interruptible(fd, &black, &stop_clone, None);
                         if child_started_at.elapsed() < FAST_FAIL_THRESHOLD {
                             fast_fails = fast_fails.saturating_add(1);
                         } else {
                             fast_fails = 1;
                         }
                         if fast_fails >= MAX_CONSECUTIVE_FAST_FAILS {
-                            let mut st = sh_clone.lock().unwrap();
-                            if st.target.as_ref() == Some(&active_target) {
-                                st.target = None;
-                                gen_clone.fetch_add(1, Ordering::Release);
-                            }
-                            if let Some(cb) = &on_lost {
+                            let lost_active = {
+                                let mut st = sh_clone.lock().unwrap();
+                                if st.target.as_ref() == Some(&active_target) {
+                                    st.target = None;
+                                    gen_clone.fetch_add(1, Ordering::Release);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if lost_active
+                                && let Some(cb) = &on_lost
+                            {
                                 cb();
                             }
                             fast_fails = 0;
@@ -307,7 +336,7 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
                     }
                 }
 
-                if !write_frame_interruptible(fd, &frame_buf, &stop_clone) {
+                if !write_frame_interruptible(fd, &frame_buf, &stop_clone, None) {
                     break;
                 }
             }
@@ -540,8 +569,18 @@ impl MobilePipeFeeder {
             let Ok(c_out) = CString::new(out_a.to_string_lossy().as_bytes()) else {
                 return;
             };
-            let in_fd = unsafe { libc::open(c_in.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-            let out_fd = unsafe { libc::open(c_out.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+            let in_fd = unsafe {
+                libc::open(
+                    c_in.as_ptr(),
+                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+                )
+            };
+            let out_fd = unsafe {
+                libc::open(
+                    c_out.as_ptr(),
+                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+                )
+            };
             if in_fd < 0 || out_fd < 0 {
                 if in_fd >= 0 {
                     unsafe { libc::close(in_fd) };
@@ -551,9 +590,12 @@ impl MobilePipeFeeder {
                 }
                 return;
             }
-            const CHUNK: usize = 3840; // 20ms @ 48kHz stereo s16le
+            const CHUNK: usize = 3840; // 20ms @ 48kHz stereo s16le (4 bytes/frame)
             let silence = vec![0u8; CHUNK];
             let mut buf = vec![0u8; CHUNK];
+            let mut rem = [0u8; 4];
+            let mut rem_len = 0usize;
+            let mut aligned_buf = Vec::with_capacity(CHUNK + 4);
             while !a_stop_main.load(Ordering::Relaxed) && !a_stop_self.load(Ordering::Relaxed) {
                 let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
                 unsafe {
@@ -565,13 +607,37 @@ impl MobilePipeFeeder {
                     tv_usec: 20_000,
                 };
                 let ready = unsafe { libc::select(in_fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv) };
-                let payload = if ready > 0 {
+                aligned_buf.clear();
+                let mut read_ok = false;
+                if ready > 0 {
                     let rc = unsafe { libc::read(in_fd, buf.as_mut_ptr().cast(), CHUNK) };
-                    if rc > 0 { &buf[..rc as usize] } else { &silence[..] }
-                } else {
-                    &silence[..]
-                };
-                if !write_frame_interruptible(out_fd, payload, &a_stop_main) {
+                    if rc > 0 {
+                        read_ok = true;
+                        aligned_buf.extend_from_slice(&rem[..rem_len]);
+                        aligned_buf.extend_from_slice(&buf[..rc as usize]);
+                        let keep = aligned_buf.len() & !3usize;
+                        let tail = aligned_buf.len() - keep;
+                        rem[..tail].copy_from_slice(&aligned_buf[keep..]);
+                        rem_len = tail;
+                        aligned_buf.truncate(keep);
+                    }
+                }
+                if !read_ok {
+                    if rem_len > 0 {
+                        aligned_buf.extend_from_slice(&rem[..rem_len]);
+                        aligned_buf.resize(4, 0);
+                        rem_len = 0;
+                    }
+                    aligned_buf.extend_from_slice(&silence[aligned_buf.len()..]);
+                }
+                if !aligned_buf.is_empty()
+                    && !write_frame_interruptible(
+                        out_fd,
+                        &aligned_buf,
+                        &a_stop_main,
+                        Some(&a_stop_self),
+                    )
+                {
                     break;
                 }
             }
@@ -783,6 +849,103 @@ mod tests {
         assert_eq!(feeder.shared.lock().unwrap().target, None);
 
         feeder.stop();
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn on_lost_runs_unlocked_and_handles_spawn_none_without_deadlock() {
+        use std::sync::atomic::AtomicUsize;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("tuckfeed_nl_{nanos}"));
+        fs::create_dir_all(&td).unwrap();
+        let fifo = td.join("nl.yuv");
+        let cfifo = CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let slot_holder: Arc<Mutex<Option<Arc<RawVideoPipeFeeder<u32>>>>> =
+            Arc::new(Mutex::new(None));
+        let holder_cb = Arc::clone(&slot_holder);
+        let lost_hits = Arc::new(AtomicUsize::new(0));
+        let lost_cb = Arc::clone(&lost_hits);
+
+        let spawn_fn: SpawnChildFn<u32> = Arc::new(|_| None);
+        let on_lost: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            lost_cb.fetch_add(1, Ordering::SeqCst);
+            if let Some(f) = holder_cb.lock().unwrap().as_ref() {
+                f.set_target(None); // Would deadlock if on_lost still held Mutex!
+            }
+        });
+
+        let feeder = Arc::new(RawVideoPipeFeeder::start(
+            fifo.clone(),
+            64,
+            36,
+            "test-unlocked",
+            Arc::clone(&stopping),
+            spawn_fn,
+            Some(on_lost),
+        ));
+        *slot_holder.lock().unwrap() = Some(Arc::clone(&feeder));
+        let _reader = fs::OpenOptions::new().read(true).custom_flags(0).open(&fifo).unwrap();
+        feeder.set_target(Some(7));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while lost_hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(lost_hits.load(Ordering::SeqCst), 1);
+        *slot_holder.lock().unwrap() = None;
+        let mut owned = Arc::try_unwrap(feeder).ok().expect("unique feeder");
+        owned.stop();
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn mobile_feeder_aligns_partial_pcm_and_unblocks_stop_promptly() {
+        use std::io::Write;
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let td = std::env::temp_dir().join(format!("tuckfeed_mob_{nanos}"));
+        fs::create_dir_all(&td).unwrap();
+        let mk_fifo = |name: &str| {
+            let p = td.join(name);
+            let cp = CString::new(p.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cp.as_ptr(), 0o600) }, 0);
+            p
+        };
+        let sc_mkv = mk_fifo("m.mkv");
+        let mv = mk_fifo("mv.yuv");
+        let ma = mk_fifo("ma.pcm");
+        let ba = mk_fifo("ba.pcm");
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let mut mf = MobilePipeFeeder::start(MobileFeedConfig {
+            scrcpy_mkv_pipe: sc_mkv,
+            video_pipe: mv.clone(),
+            audio_pipe: ma.clone(),
+            bridge_audio_pipe: ba.clone(),
+            vaapi_device: None,
+            out_w: 64,
+            out_h: 36,
+            fit_mode: "contain".into(),
+            pad_top: false,
+            ff_env: vec![],
+            stopping: Arc::clone(&stopping),
+            on_mobile_lost: None,
+        });
+
+        let _v_reader = fs::OpenOptions::new().read(true).custom_flags(0).open(&mv).unwrap();
+        let mut a_reader = fs::OpenOptions::new().read(true).custom_flags(0).open(&ma).unwrap();
+        let mut br_writer = fs::OpenOptions::new().write(true).custom_flags(0).open(&ba).unwrap();
+        // Write 5 bytes (non-4-byte aligned): pump must emit 4-byte aligned frames first!
+        br_writer.write_all(&[1, 2, 3, 4, 5]).unwrap();
+        let mut out_pcm = [0u8; 4];
+        a_reader.read_exact(&mut out_pcm).unwrap();
+        assert_eq!(out_pcm, [1, 2, 3, 4]);
+
+        // Unblock & verify stop completes even before stopping=true when reader exits
+        drop(a_reader);
+        mf.stop();
         let _ = fs::remove_dir_all(&td);
     }
 }

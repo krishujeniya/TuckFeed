@@ -1,22 +1,24 @@
 use crate::config::{
     ALLOWED_ENCODERS, ALLOWED_FIT_MODES, ALLOWED_FPS, ALLOWED_RESOLUTIONS, MAX_BITRATE_KBPS,
     MIN_BITRATE_KBPS, Result, SNAP_FFMPEG_LIB_DIRS, SNAP_LIBVA_DRIVERS_DIR, StreamOptions,
-    StreamTarget, TuckError, WINDOW_FEED_SIZE, adb_serial_regex, default_scrcpy_bin, dev_dri_regex,
-    dev_video_regex, display_regex, home_dir, pulse_source_regex, resolve_adb_bin,
-    resolve_ffmpeg_bin, resolve_libzmq_path, validate_tee_safe_path, verify_private_path,
+    StreamTarget, TuckError, WINDOW_FEED_SIZE, adb_serial_regex, create_private_dir,
+    default_scrcpy_bin, dev_dri_regex, dev_video_regex, display_regex, home_dir,
+    pulse_source_regex, resolve_adb_bin, resolve_ffmpeg_bin, resolve_libzmq_path,
+    validate_tee_safe_path,
 };
 use crate::slates::{
     CamBarSlot, SlateKind, banner_bar_height, ensure_banner_image, ensure_banner_with_cam,
     ensure_slate_image, load_brand_config, parse_resolution,
 };
 use regex::Regex;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::BufReader;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -28,7 +30,7 @@ fn validate_char_device(path: &Path, pat: &Regex, label: &str) -> Result<()> {
     if !pat.is_match(&raw) {
         return Err(TuckError::Validation(format!("Invalid {label} path: {raw}")));
     }
-    let meta = fs::symlink_metadata(path)
+    let meta = std::fs::symlink_metadata(path)
         .map_err(|e| TuckError::Validation(format!("Missing {label} {raw}: {e}")))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_char_device() {
         return Err(TuckError::Validation(format!("{raw} is not a character device")));
@@ -986,7 +988,7 @@ pub fn verify_tls_endpoint(host: &str, port: u16, ca_file: &Path) -> Result<()> 
         .map_err(|e| TuckError::Validation(format!("Cannot open CA file {}: {e}", ca_file.display())))?;
     let mut reader = BufReader::new(ca_fd);
     let mut roots = RootCertStore::empty();
-    for cert_res in rustls_pemfile::certs(&mut reader) {
+    for cert_res in CertificateDer::pem_reader_iter(&mut reader) {
         let cert = cert_res.map_err(|e| TuckError::Validation(format!("Invalid CA PEM cert: {e}")))?;
         let _ = roots.add(cert);
     }
@@ -1076,9 +1078,10 @@ pub fn check_adb_device(expected_serial: Option<&str>) -> Result<String> {
         ));
     }
     if let Some(exp) = expected_serial
-        && !devices.iter().any(|d| d.starts_with(&format!("{exp} "))) {
-            return Err(TuckError::Validation(format!("ADB device '{exp}' not found")));
-        }
+        && !devices.iter().any(|d| d.split_whitespace().next() == Some(exp))
+    {
+        return Err(TuckError::Validation(format!("ADB device '{exp}' not found")));
+    }
     Ok(devices[0].to_string())
 }
 
@@ -1111,7 +1114,10 @@ fn detect_cam_capture_size(ffmpeg_bin: &Path, cam_device: &Path, prefer_hd: bool
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        if combined.contains("640x480") {
+        if combined
+            .lines()
+            .any(|line| line.contains("yuyv422") && line.contains("640x480"))
+        {
             return "640x480".into();
         }
     }
@@ -1358,11 +1364,7 @@ pub struct InstanceLock {
 impl InstanceLock {
     pub fn acquire(lock_dir: Option<&Path>) -> Result<Self> {
         let target_dir = lock_dir.map(PathBuf::from).unwrap_or_else(default_lock_dir);
-        fs::create_dir_all(&target_dir)
-            .map_err(|e| TuckError::Runtime(format!("Failed lock dir creation: {e}")))?;
-        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| TuckError::Runtime(format!("Failed chmod on lock dir: {e}")))?;
-        verify_private_path(&target_dir, true)?;
+        create_private_dir(&target_dir)?;
 
         let lock_path = target_dir.join("tuckfeed.lock");
         let cpath = CString::new(lock_path.to_string_lossy().as_bytes())
@@ -1620,7 +1622,7 @@ mod tests {
         assert!(InstanceLock::acquire(Some(&td)).is_err());
         drop(l1);
         assert!(InstanceLock::acquire(Some(&td)).is_ok());
-        let _ = fs::remove_dir_all(&td);
+        let _ = std::fs::remove_dir_all(&td);
     }
 
     #[test]

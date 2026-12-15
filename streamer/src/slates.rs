@@ -1,9 +1,10 @@
-use crate::config::{TuckError, Result, config_dir, verify_safe_regular_file};
+use crate::config::{TuckError, Result, config_dir, create_private_dir, verify_safe_regular_file};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use image::{ImageFormat, Rgba, RgbaImage, imageops};
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::BufWriter;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub const LOGO_BLUE_ACCENT: [u8; 4] = [40, 224, 248, 255];
@@ -670,31 +671,58 @@ pub fn extract_keyed_emblem(logo_path: &Path) -> Option<RgbaImage> {
 
 fn ensure_private_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", parent.display())))?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-            .map_err(|e| TuckError::Runtime(format!("Failed chmod on {}: {e}", parent.display())))?;
+        create_private_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn write_png_atomic_private(dyn_img: &image::DynamicImage, path: &Path) -> Result<()> {
+    ensure_private_parent(path)?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(TuckError::Validation(format!(
+            "Refusing symlink asset target: {}",
+            path.display()
+        )));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("asset.png");
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}.{nanos}", std::process::id()));
+    let file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp_path)
+        .map_err(|e| TuckError::Runtime(format!("Failed creating temp PNG {}: {e}", tmp_path.display())))?;
+    let mut writer = BufWriter::new(file);
+    if let Err(e) = dyn_img.write_to(&mut writer, ImageFormat::Png) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(TuckError::Runtime(format!("Failed writing PNG {}: {e}", path.display())));
+    }
+    drop(writer);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(TuckError::Runtime(format!("Failed saving PNG {}: {e}", path.display())));
     }
     Ok(())
 }
 
 fn save_rgb_png(img: &RgbaImage, path: &Path) -> Result<()> {
-    ensure_private_parent(path)?;
     let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-    rgb.save_with_format(path, ImageFormat::Png)
-        .map_err(|e| TuckError::Runtime(format!("Failed writing PNG {}: {e}", path.display())))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| TuckError::Runtime(format!("Failed chmod 0600 on {}: {e}", path.display())))?;
-    Ok(())
+    write_png_atomic_private(&image::DynamicImage::ImageRgb8(rgb), path)
 }
 
 fn save_rgba_png(img: &RgbaImage, path: &Path) -> Result<()> {
-    ensure_private_parent(path)?;
-    img.save_with_format(path, ImageFormat::Png)
-        .map_err(|e| TuckError::Runtime(format!("Failed writing PNG {}: {e}", path.display())))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| TuckError::Runtime(format!("Failed chmod 0600 on {}: {e}", path.display())))?;
-    Ok(())
+    write_png_atomic_private(&image::DynamicImage::ImageRgba8(img.clone()), path)
 }
 
 fn stamp_path_for(asset_path: &Path) -> PathBuf {
@@ -703,13 +731,20 @@ fn stamp_path_for(asset_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn file_mtime_sig(path: &Path) -> (i64, i64) {
+    fs::symlink_metadata(path)
+        .map(|m| (m.mtime(), m.mtime_nsec()))
+        .unwrap_or((0, 0))
+}
+
 fn read_asset_stamp(asset_path: &Path) -> Option<String> {
-    fs::read_to_string(stamp_path_for(asset_path)).ok()
+    let sp = stamp_path_for(asset_path);
+    let safe = verify_safe_regular_file(&sp, "asset stamp").ok()?;
+    fs::read_to_string(safe).ok()
 }
 
 fn write_asset_stamp(asset_path: &Path, stamp: &str) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let sp = stamp_path_for(asset_path);
     let mut f = fs::OpenOptions::new()
         .create(true)
@@ -733,15 +768,15 @@ pub fn ensure_slate_image(
 ) -> Result<PathBuf> {
     let (width, height) = parse_resolution(resolution)?;
     let logo_candidate = ad_dir.join("logo.png");
-    let l_mt = if logo_candidate.exists() {
-        fs::metadata(&logo_candidate).map(|m| m.mtime()).unwrap_or(0)
+    let (l_s, l_ns) = if logo_candidate.exists() {
+        file_mtime_sig(&logo_candidate)
     } else {
-        0
+        (0, 0)
     };
-    let f_mt = resolve_display_font_path(ad_dir)
-        .and_then(|p| fs::metadata(&p).map(|m| m.mtime()).ok())
-        .unwrap_or(0);
-    let expected_stamp = format!("{width}x{height}|{}|{l_mt}|{f_mt}", ad_dir.display());
+    let (f_s, f_ns) = resolve_display_font_path(ad_dir)
+        .map(|p| file_mtime_sig(&p))
+        .unwrap_or((0, 0));
+    let expected_stamp = format!("{width}x{height}|{}|{l_s}.{l_ns}|{f_s}.{f_ns}", ad_dir.display());
 
     if target_path.exists() {
         let resolved = verify_safe_regular_file(target_path, kind.as_str())?;
@@ -942,20 +977,20 @@ fn ensure_banner_assets(
     };
     let (width, height) = parse_resolution(resolution)?;
     let bar_h = banner_bar_height(height);
-    let logo_mt = logo_file
+    let (logo_s, logo_ns) = logo_file
         .as_ref()
-        .and_then(|p| fs::metadata(p).map(|m| m.mtime()).ok())
-        .unwrap_or(0);
-    let font_mt = resolve_display_font_path(ad_dir)
-        .and_then(|p| fs::metadata(&p).map(|m| m.mtime()).ok())
-        .unwrap_or(0);
+        .map(|p| file_mtime_sig(p))
+        .unwrap_or((0, 0));
+    let (font_s, font_ns) = resolve_display_font_path(ad_dir)
+        .map(|p| file_mtime_sig(&p))
+        .unwrap_or((0, 0));
     let soc_sig: Vec<String> = brand
         .socials
         .iter()
         .map(|s| format!("{}:{}", s.platform, s.handle))
         .collect();
     let expected_stamp = format!(
-        "{width}x{bar_h}|{}|{:?}|{}|{logo_mt}|{font_mt}|{}|{}",
+        "{width}x{bar_h}|{}|{:?}|{}|{logo_s}.{logo_ns}|{font_s}.{font_ns}|{}|{}",
         brand.title,
         brand.accent_rgb,
         soc_sig.join(","),
@@ -1032,25 +1067,39 @@ fn ensure_banner_assets(
     let rx_start = rx_end - max_row_w;
 
     let bold_r = (5.0 * scale).round().max(2.0) as i32;
-    let title_crop = render_bold_tracked_text_layer(
+    let base_title_px = (62.0 * scale).max(28.0);
+    let base_title_tracking = 3.2 * scale;
+    let mut title_crop = render_bold_tracked_text_layer(
         &display_font,
         &brand.title,
-        (62.0 * scale).max(28.0),
-        3.2 * scale,
+        base_title_px,
+        base_title_tracking,
         [248, 250, 252, 255],
         bold_r,
     );
-    let title_w = title_crop.width() as f32;
 
     let (optical_cx, tx, cam_slot) = if cam_frame_path.is_some() {
         let (cam_w, cam_h) = banner_cam_slot_size(bar_h);
         let right_bound = if soc_items.is_empty() { rx_end } else { rx_start };
+        let min_gap = 8.0 * scale;
+        let max_title_w = (right_bound - left_inner - cam_w as f32 - 3.0 * min_gap).max(40.0 * scale);
+        if title_crop.width() as f32 > max_title_w {
+            let ratio = (max_title_w / title_crop.width() as f32).clamp(0.42, 1.0);
+            title_crop = render_bold_tracked_text_layer(
+                &display_font,
+                &brand.title,
+                (base_title_px * ratio).max(20.0),
+                base_title_tracking * ratio,
+                [248, 250, 252, 255],
+                bold_r,
+            );
+        }
+        let title_w = title_crop.width() as f32;
         let raw_gap = (right_bound - left_inner - title_w - cam_w as f32) / 3.0;
-        let gap = raw_gap.max(8.0 * scale);
+        let gap = raw_gap.max(min_gap);
         let t_x = (left_inner + gap).round() as i32;
-        let c_x = (t_x as f32 + title_w + gap)
-            .round()
-            .clamp(0.0, width.saturating_sub(cam_w) as f32) as u32;
+        let max_cx = (right_bound - cam_w as f32 - min_gap).max(0.0);
+        let c_x = (t_x as f32 + title_w + gap).round().clamp(0.0, max_cx) as u32;
         let c_y = bar_h.saturating_sub(cam_h) / 2;
         (
             t_x as f32 + title_w * 0.5,
@@ -1063,6 +1112,7 @@ fn ensure_banner_assets(
             }),
         )
     } else {
+        let title_w = title_crop.width() as f32;
         let cx = if soc_items.is_empty() {
             width as f32 * 0.5
         } else {
@@ -1282,6 +1332,26 @@ mod tests {
         ensure_banner_image(&bot, "1280x720", &ad, &brand).unwrap();
         let bytes_v3 = fs::read(&bot).unwrap();
         assert_ne!(bytes_v2, bytes_v3, "deleted logo.png must invalidate banner cache");
+
+        // Long title with camera slot must still fit left of socials inside bar width.
+        let long_brand = BrandConfig {
+            title: "ULTRA LONG STREAM CHANNEL NAME".into(),
+            socials: vec![SocialEntry {
+                platform: "x".into(),
+                handle: "@krishujeniya".into(),
+            }],
+            ..brand
+        };
+        let cam_bot = td.join("bot_long.png");
+        let cam_frm = td.join("frm_long.png");
+        let (_, long_slot) = ensure_banner_with_cam(&cam_bot, &cam_frm, "1280x720", &ad, &long_brand).unwrap();
+        assert!(long_slot.x + long_slot.w < 1280);
+
+        // Symlink .stamp target must never be read or followed when writing slates.
+        let slate_p = td.join("coming_soon.png");
+        ensure_slate_image(SlateKind::ComingSoon, &slate_p, &slate_p, "1280x720", &ad).unwrap();
+        assert!(ensure_slate_image(SlateKind::ComingSoon, &td.join("missing.png"), &slate_p, "1280x720", &ad).is_err());
+
         let _ = fs::remove_dir_all(&td);
     }
 }

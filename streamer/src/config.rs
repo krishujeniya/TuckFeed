@@ -1,8 +1,8 @@
 use regex::Regex;
 use serde_json::Value;
 use std::fmt;
-use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use url::Url;
@@ -238,6 +238,10 @@ pub fn resolve_adb_bin() -> PathBuf {
     find_in_path("adb").unwrap_or_else(|| PathBuf::from(DEFAULT_ADB_BIN))
 }
 
+pub fn resolve_kick_clipper_from_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
 pub fn resolve_kick_clipper_bin() -> Option<PathBuf> {
     if let Some(env_bin) = std::env::var_os("TUCKFEED_CLIPPER")
         && !env_bin.is_empty()
@@ -250,15 +254,10 @@ pub fn resolve_kick_clipper_bin() -> Option<PathBuf> {
     if let Some(p) = find_in_path("kick-clipper") {
         return Some(p);
     }
-    let local = home_dir().join(".local").join("bin").join("kick-clipper");
-    if local.is_file() {
-        return Some(local);
-    }
-    let repo_cand = project_root().join("..").join("clipper").join(".venv").join("bin").join("kick-clipper");
-    if repo_cand.is_file() {
-        return Some(repo_cand);
-    }
-    None
+    resolve_kick_clipper_from_candidates(&[
+        home_dir().join(".local").join("bin").join("kick-clipper"),
+        project_root().join("..").join("clipper").join(".venv").join("bin").join("kick-clipper"),
+    ])
 }
 
 pub fn project_root() -> PathBuf {
@@ -333,7 +332,7 @@ pub fn format_utc_iso_and_stamp(now: std::time::SystemTime) -> (String, String, 
 
 pub fn validate_tee_safe_path(path: &Path) -> Result<()> {
     let raw = path.to_string_lossy();
-    if raw.is_empty() || raw.contains([':', '|', '[', ']', '\'', '"', '\n', '\r']) {
+    if raw.is_empty() || raw.contains([':', '|', '[', ']', '\'', '"', '\\', '\n', '\r']) {
         return Err(TuckError::Validation(format!(
             "Unsafe characters in session path for FFmpeg tee: {raw}"
         )));
@@ -341,27 +340,33 @@ pub fn validate_tee_safe_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn prepare_session_dir(base: &Path, now: std::time::SystemTime, pid: u32) -> Result<PathBuf> {
-    validate_tee_safe_path(base)?;
-    if let Ok(meta) = fs::symlink_metadata(base)
+pub fn create_private_dir(dir: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir)
         && meta.file_type().is_symlink()
     {
         return Err(TuckError::Validation(format!(
-            "Refusing symlink clip directory: {}",
-            base.display()
+            "Refusing symlink directory: {}",
+            dir.display()
         )));
     }
-    fs::create_dir_all(base)
-        .map_err(|e| TuckError::Runtime(format!("Failed creating clip dir {}: {e}", base.display())))?;
-    fs::set_permissions(base, fs::Permissions::from_mode(0o700))
-        .map_err(|e| TuckError::Runtime(format!("Failed chmod 700 on {}: {e}", base.display())))?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| TuckError::Runtime(format!("Failed creating dir {}: {e}", dir.display())))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| TuckError::Runtime(format!("Failed chmod 700 on {}: {e}", dir.display())))?;
+    verify_private_path(dir, true)?;
+    Ok(())
+}
+
+pub fn prepare_session_dir(base: &Path, now: std::time::SystemTime, pid: u32) -> Result<PathBuf> {
+    validate_tee_safe_path(base)?;
+    create_private_dir(base)?;
     let (_, stamp, _) = format_utc_iso_and_stamp(now);
     let sess = base.join(format!("session_{stamp}_{pid}"));
     validate_tee_safe_path(&sess)?;
-    fs::create_dir_all(&sess)
-        .map_err(|e| TuckError::Runtime(format!("Failed creating session dir {}: {e}", sess.display())))?;
-    fs::set_permissions(&sess, fs::Permissions::from_mode(0o700))
-        .map_err(|e| TuckError::Runtime(format!("Failed chmod 700 on {}: {e}", sess.display())))?;
+    create_private_dir(&sess)?;
     Ok(sess)
 }
 
@@ -556,6 +561,11 @@ fn parse_target_object(
     } else {
         format!("/{trimmed_path}")
     };
+    if app_path.contains([':', '|', '[', ']', '\'', '"', '\\', '\n', '\r']) {
+        return Err(TuckError::Validation(
+            "Server URL path contains disallowed tee/filter characters".into(),
+        ));
+    }
 
     let name = obj
         .get("name")
@@ -712,6 +722,7 @@ mod tests {
         assert!(sess.ends_with("session_19700101_000000_42"));
         assert_eq!(fs::metadata(&sess).unwrap().permissions().mode() & 0o777, 0o700);
         assert!(prepare_session_dir(&td.join("bad:dir"), UNIX_EPOCH, 1).is_err());
+        assert!(prepare_session_dir(&td.join("bad\\dir"), UNIX_EPOCH, 1).is_err());
 
         let sym = td.join("sym_clips");
         std::os::unix::fs::symlink(&td, &sym).unwrap();
@@ -724,9 +735,35 @@ mod tests {
         let td = temp_dir("clipbin");
         let fake_bin = td.join("kick-clipper");
         fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        // Verify candidate path resolution directly without mutating global process env.
-        assert!(fake_bin.is_file());
+        assert_eq!(
+            resolve_kick_clipper_from_candidates(&[td.join("missing"), fake_bin.clone()]),
+            Some(fake_bin)
+        );
+        assert_eq!(
+            resolve_kick_clipper_from_candidates(&[td.join("missing")]),
+            None
+        );
         let _ = fs::remove_dir_all(&td);
-        let _ = resolve_kick_clipper_bin();
+    }
+
+    #[test]
+    fn rejects_disallowed_url_paths_userinfo_queries_and_empty_targets() {
+        let td = temp_dir("cfg_edges");
+        fs::create_dir_all(&td).unwrap();
+        fs::set_permissions(&td, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bad_cases = [
+            serde_json::json!({"targets": []}),
+            serde_json::json!({"settings": {"server": "rtmps://user:pw@live.kick.com/app", "key": "sk_valid_12345"}}),
+            serde_json::json!({"settings": {"server": "rtmps://live.kick.com/app?x=1", "key": "sk_valid_12345"}}),
+            serde_json::json!({"settings": {"server": "rtmps://live.kick.com/app|[f=flv]/tmp/p", "key": "sk_valid_12345"}}),
+        ];
+        for (i, payload) in bad_cases.iter().enumerate() {
+            let p = td.join(format!("svc_{i}.json"));
+            fs::write(&p, payload.to_string()).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(load_stream_targets(&p, &[], false).is_err(), "case {i} must fail");
+        }
+        let _ = fs::remove_dir_all(&td);
     }
 }

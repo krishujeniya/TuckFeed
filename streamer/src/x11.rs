@@ -3,6 +3,7 @@ use crate::config::{
     SCENE_WINDOW, SelectableWindow, X11WindowSnapshot,
 };
 use std::collections::HashMap;
+use std::sync::Mutex;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, MapState, Window, WindowClass};
 use x11rb::rust_connection::RustConnection;
@@ -111,7 +112,6 @@ pub fn classify_wm_class(wm_class: &str) -> (bool, &'static str) {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let joined = tokens.join(" ");
     if TERMINAL_WM_CLASSES
         .iter()
         .any(|t| tokens.iter().any(|tok| matches_class_token(tok, t)))
@@ -119,7 +119,7 @@ pub fn classify_wm_class(wm_class: &str) -> (bool, &'static str) {
         return (true, "Terminal");
     }
     for (needle, label) in APP_CATEGORY_MAP {
-        if joined.contains(needle) {
+        if tokens.iter().any(|tok| matches_class_token(tok, needle)) {
             return (false, label);
         }
     }
@@ -253,6 +253,7 @@ pub struct X11Inspector {
     atom_wtype: Atom,
     atom_pid: Atom,
     atom_class: Atom,
+    atom_names: Mutex<HashMap<Atom, String>>,
 }
 
 impl X11Inspector {
@@ -284,6 +285,7 @@ impl X11Inspector {
             atom_wtype,
             atom_pid,
             atom_class,
+            atom_names: Mutex::new(HashMap::new()),
         })
     }
 
@@ -324,11 +326,19 @@ impl X11Inspector {
     fn get_window_types(&self, win: Window) -> Vec<String> {
         let atoms = self.get_u32_prop(win, self.atom_wtype);
         let mut names = Vec::with_capacity(atoms.len());
+        let mut cache = self.atom_names.lock().unwrap();
         for atom in atoms {
+            if let Some(cached) = cache.get(&atom) {
+                names.push(cached.clone());
+                continue;
+            }
             if let Ok(c) = self.conn.get_atom_name(atom)
-                && let Ok(r) = c.reply() {
-                    names.push(String::from_utf8_lossy(&r.name).into_owned());
-                }
+                && let Ok(r) = c.reply()
+            {
+                let name = String::from_utf8_lossy(&r.name).into_owned();
+                cache.insert(atom, name.clone());
+                names.push(name);
+            }
         }
         names
     }
@@ -440,9 +450,15 @@ impl WindowInspector for X11Inspector {
         };
 
         let stack = self.get_u32_prop(self.root, self.atom_stack);
+        let mut viewable_cache: HashMap<Window, bool> = HashMap::with_capacity(stack.len() + 2);
+        if active != 0 {
+            viewable_cache.insert(active, active_viewable);
+        }
         let mut terminal_windows = Vec::new();
         for &w in &stack {
-            let (v, _, _) = self.get_viewable_size(w);
+            let v = *viewable_cache
+                .entry(w)
+                .or_insert_with(|| self.get_viewable_size(w).0);
             if v && classify_wm_class(&self.get_wm_class(w)).0 {
                 terminal_windows.push(w);
             }
@@ -451,26 +467,33 @@ impl WindowInspector for X11Inspector {
         let mut windows_above_active = Vec::new();
         let mut terminal_above_active = false;
         if active != 0
-            && let Some(pos) = stack.iter().position(|&w| w == active) {
-                for &upper in &stack[pos + 1..] {
-                    if self.get_viewable_size(upper).0 {
-                        windows_above_active.push(self.get_window_types(upper));
-                    }
-                    if terminal_windows.contains(&upper) {
-                        terminal_above_active = true;
-                    }
+            && let Some(pos) = stack.iter().position(|&w| w == active)
+        {
+            for &upper in &stack[pos + 1..] {
+                let v = *viewable_cache
+                    .entry(upper)
+                    .or_insert_with(|| self.get_viewable_size(upper).0);
+                if v {
+                    windows_above_active.push(self.get_window_types(upper));
+                }
+                if terminal_windows.contains(&upper) {
+                    terminal_above_active = true;
                 }
             }
+        }
 
         let mut selected_viewable = false;
         let mut selected_covered_by_terminal = false;
         if let Some(sel) = selected_window_id {
-            selected_viewable = self.get_viewable_size(sel).0;
+            selected_viewable = *viewable_cache
+                .entry(sel)
+                .or_insert_with(|| self.get_viewable_size(sel).0);
             if selected_viewable
                 && let Some(pos) = stack.iter().position(|&w| w == sel)
-                    && stack[pos + 1..].iter().any(|u| terminal_windows.contains(u)) {
-                        selected_covered_by_terminal = true;
-                    }
+                && stack[pos + 1..].iter().any(|u| terminal_windows.contains(u))
+            {
+                selected_covered_by_terminal = true;
+            }
         }
 
         let mut override_popups_above_frame = 0usize;
@@ -544,6 +567,33 @@ mod tests {
         assert_eq!(classify_wm_class("bigfoot|BigfootApp"), (false, "Desktop App"));
         assert_eq!(classify_wm_class("foot|Foot"), (true, "Terminal"));
         assert_eq!(classify_wm_class("foot-server|Foot"), (true, "Terminal"));
+        assert_eq!(classify_wm_class("jobs|JobsApp"), (false, "Desktop App"));
+        assert_eq!(classify_wm_class("frozen|Frozen"), (false, "Desktop App"));
+        assert_eq!(classify_wm_class("barcode|Scanner"), (false, "Desktop App"));
+        assert_eq!(classify_wm_class("knowledge|Wiki"), (false, "Desktop App"));
+
+        let mut popup_snap = X11WindowSnapshot {
+            active_window: 10,
+            active_title: "tuckfeed-scrcpy-1".into(),
+            active_pid: Some(123),
+            active_viewable: true,
+            active_width: 1920,
+            active_height: 1080,
+            screen_width: 1920,
+            screen_height: 1080,
+            override_popups_above_frame: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_x11_visibility(&popup_snap, "tuckfeed-scrcpy-1", Some(123), true, false),
+            (false, "Popup visible")
+        );
+        popup_snap.override_popups_above_frame = 0;
+        popup_snap.active_pid = Some(999);
+        assert_eq!(
+            evaluate_x11_visibility(&popup_snap, "tuckfeed-scrcpy-1", Some(123), true, false),
+            (false, "Other application active")
+        );
     }
 
     #[test]
