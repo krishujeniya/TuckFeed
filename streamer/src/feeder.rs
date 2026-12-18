@@ -45,7 +45,15 @@ fn read_exact_interruptible(
             tv_sec: 0,
             tv_usec: 100_000,
         };
-        let ready = unsafe { libc::select(fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv) };
+        let ready = unsafe {
+            libc::select(
+                fd + 1,
+                &mut rfds,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut tv,
+            )
+        };
         if ready <= 0 {
             continue;
         }
@@ -65,8 +73,7 @@ fn write_frame_interruptible(
 ) -> bool {
     let mut sent = 0usize;
     while sent < frame.len() {
-        if stopping.load(Ordering::Relaxed)
-            || extra_stop.is_some_and(|s| s.load(Ordering::Relaxed))
+        if stopping.load(Ordering::Relaxed) || extra_stop.is_some_and(|s| s.load(Ordering::Relaxed))
         {
             return false;
         }
@@ -79,7 +86,15 @@ fn write_frame_interruptible(
             tv_sec: 0,
             tv_usec: 200_000,
         };
-        let ready = unsafe { libc::select(fd + 1, std::ptr::null_mut(), &mut wfds, std::ptr::null_mut(), &mut tv) };
+        let ready = unsafe {
+            libc::select(
+                fd + 1,
+                std::ptr::null_mut(),
+                &mut wfds,
+                std::ptr::null_mut(),
+                &mut tv,
+            )
+        };
         if ready <= 0 {
             continue;
         }
@@ -88,7 +103,9 @@ fn write_frame_interruptible(
             sent += rc as usize;
         } else {
             let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::Interrupted {
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.kind() == std::io::ErrorKind::Interrupted
+            {
                 continue;
             }
             return false;
@@ -99,9 +116,7 @@ fn write_frame_interruptible(
 
 fn spawn_ffmpeg_raw_pipe(args: &[String], ff_env: &[(String, String)]) -> Option<Child> {
     let mut cmd = Command::new(resolve_ffmpeg_bin());
-    cmd.args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
     for (k, v) in ff_env {
         cmd.env(k, v);
     }
@@ -247,7 +262,11 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
                     st.child.take()
                 };
                 let mut child_started_at = Instant::now();
-                if active_child.as_mut().map(|c| c.try_wait().ok().flatten().is_some()).unwrap_or(true) {
+                if active_child
+                    .as_mut()
+                    .map(|c| c.try_wait().ok().flatten().is_some())
+                    .unwrap_or(true)
+                {
                     if let Some(mut old_c) = active_child.take() {
                         terminate_child(&mut old_c, label);
                     }
@@ -266,9 +285,7 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
                                 false
                             }
                         };
-                        if lost_active
-                            && let Some(cb) = &on_lost
-                        {
+                        if lost_active && let Some(cb) = &on_lost {
                             cb();
                         }
                         continue;
@@ -281,7 +298,13 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
                     continue;
                 };
                 let ok_read = if let Some(mut stdout) = child.stdout.take() {
-                    let got = read_exact_interruptible(&mut stdout, &mut frame_buf, &stop_clone, gen_id, &gen_clone);
+                    let got = read_exact_interruptible(
+                        &mut stdout,
+                        &mut frame_buf,
+                        &stop_clone,
+                        gen_id,
+                        &gen_clone,
+                    );
                     if got && gen_clone.load(Ordering::Acquire) == gen_id {
                         child.stdout = Some(stdout);
                     }
@@ -292,7 +315,9 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
 
                 if !ok_read {
                     terminate_child(&mut child, label);
-                    if !stop_clone.load(Ordering::Relaxed) && gen_clone.load(Ordering::Acquire) == gen_id {
+                    if !stop_clone.load(Ordering::Relaxed)
+                        && gen_clone.load(Ordering::Acquire) == gen_id
+                    {
                         let _ = write_frame_interruptible(fd, &black, &stop_clone, None);
                         if child_started_at.elapsed() < FAST_FAIL_THRESHOLD {
                             fast_fails = fast_fails.saturating_add(1);
@@ -310,9 +335,7 @@ impl<T: PartialEq + Clone + Send + 'static> RawVideoPipeFeeder<T> {
                                     false
                                 }
                             };
-                            if lost_active
-                                && let Some(cb) = &on_lost
-                            {
+                            if lost_active && let Some(cb) = &on_lost {
                                 cb();
                             }
                             fast_fails = 0;
@@ -407,7 +430,8 @@ impl WindowPipeFeeder {
         stopping: Arc<AtomicBool>,
         on_window_lost: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
-        let spawn_fn: SpawnChildFn<u32> = Arc::new(move |&wid| spawn_window_capture(&display, wid, &ff_env));
+        let spawn_fn: SpawnChildFn<u32> =
+            Arc::new(move |&wid| spawn_window_capture(&display, wid, &ff_env));
         Self {
             inner: RawVideoPipeFeeder::start(
                 pipe_path,
@@ -456,7 +480,8 @@ struct MobileBridgeArgs {
     ff_env: Vec<(String, String)>,
 }
 
-fn spawn_mobile_bridge(cfg: &MobileBridgeArgs) -> Option<Child> {
+/// Build FFmpeg arguments for decoding scrcpy's MKV pipe into raw YUV420p video and PCM audio FIFOs.
+fn build_mobile_bridge_args(cfg: &MobileBridgeArgs) -> Vec<String> {
     let scrcpy_mkv: &Path = &cfg.scrcpy_mkv;
     let bridge_audio: &Path = &cfg.bridge_audio;
     let vaapi_device = cfg.vaapi_device.as_deref();
@@ -464,8 +489,9 @@ fn spawn_mobile_bridge(cfg: &MobileBridgeArgs) -> Option<Child> {
     let out_h = cfg.out_h;
     let fit_mode = cfg.fit_mode.as_str();
     let pad_top = cfg.pad_top;
-    let ff_env = &cfg.ff_env;
+    // -y is required so FFmpeg opens the pre-created bridge_audio FIFO instead of failing with "already exists".
     let mut args = vec![
+        "-y".into(),
         "-nostdin".into(),
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -531,7 +557,12 @@ fn spawn_mobile_bridge(cfg: &MobileBridgeArgs) -> Option<Child> {
         "s16le".into(),
         bridge_audio.to_string_lossy().into_owned(),
     ]);
-    spawn_ffmpeg_raw_pipe(&args, ff_env)
+    args
+}
+
+fn spawn_mobile_bridge(cfg: &MobileBridgeArgs) -> Option<Child> {
+    let args = build_mobile_bridge_args(cfg);
+    spawn_ffmpeg_raw_pipe(&args, &cfg.ff_env)
 }
 
 pub struct MobilePipeFeeder {
@@ -606,7 +637,15 @@ impl MobilePipeFeeder {
                     tv_sec: 0,
                     tv_usec: 20_000,
                 };
-                let ready = unsafe { libc::select(in_fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv) };
+                let ready = unsafe {
+                    libc::select(
+                        in_fd + 1,
+                        &mut rfds,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut tv,
+                    )
+                };
                 aligned_buf.clear();
                 let mut read_ok = false;
                 if ready > 0 {
@@ -675,7 +714,8 @@ impl MobilePipeFeeder {
     }
 
     pub fn set_active(&self, active: bool) {
-        self.video_inner.set_target(if active { Some(true) } else { None });
+        self.video_inner
+            .set_target(if active { Some(true) } else { None });
     }
 
     pub fn stop(&mut self) {
@@ -736,7 +776,8 @@ impl CamPipeFeeder {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.inner.set_target(if enabled { Some(true) } else { None });
+        self.inner
+            .set_target(if enabled { Some(true) } else { None });
     }
 
     pub fn stop(&mut self) {
@@ -753,7 +794,10 @@ mod tests {
 
     #[test]
     fn feeder_pumps_idle_black_frame_and_stops_cleanly() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_feed_{nanos}"));
         fs::create_dir_all(&td).unwrap();
         let fifo = td.join("win.yuv");
@@ -761,9 +805,19 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(cfifo.as_ptr(), 0o600) }, 0);
 
         let stopping = Arc::new(AtomicBool::new(false));
-        let mut feeder = WindowPipeFeeder::start(fifo.clone(), ":0.0".into(), vec![], Arc::clone(&stopping), None);
+        let mut feeder = WindowPipeFeeder::start(
+            fifo.clone(),
+            ":0.0".into(),
+            vec![],
+            Arc::clone(&stopping),
+            None,
+        );
 
-        let mut f = fs::OpenOptions::new().read(true).custom_flags(0).open(&fifo).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0)
+            .open(&fifo)
+            .unwrap();
         let mut buf = [0u8; 4096];
         assert_eq!(f.read(&mut buf).unwrap(), 4096);
         assert!(buf.iter().all(|b| *b == 0x10));
@@ -775,7 +829,10 @@ mod tests {
 
     #[test]
     fn cam_feeder_pumps_idle_black_frame_and_stops_cleanly() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_cam_feed_{nanos}"));
         fs::create_dir_all(&td).unwrap();
         let fifo = td.join("cam.yuv");
@@ -794,7 +851,11 @@ mod tests {
             on_cam_lost: None,
         });
 
-        let mut f = fs::OpenOptions::new().read(true).custom_flags(0).open(&fifo).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0)
+            .open(&fifo)
+            .unwrap();
         let mut buf = [0u8; 1024];
         assert_eq!(f.read(&mut buf).unwrap(), 1024);
         assert!(buf.iter().all(|b| *b == 0x10));
@@ -807,7 +868,10 @@ mod tests {
     #[test]
     fn raw_feeder_fast_fail_backoff_clears_target_and_fires_on_lost() {
         use std::sync::atomic::AtomicUsize;
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_ff_{nanos}"));
         fs::create_dir_all(&td).unwrap();
         let fifo = td.join("ff.yuv");
@@ -837,7 +901,11 @@ mod tests {
             spawn_fn,
             Some(on_lost),
         );
-        let _reader = fs::OpenOptions::new().read(true).custom_flags(0).open(&fifo).unwrap();
+        let _reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0)
+            .open(&fifo)
+            .unwrap();
         feeder.set_target(Some(true));
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -845,7 +913,10 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert_eq!(lost_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(spawns.load(Ordering::SeqCst), MAX_CONSECUTIVE_FAST_FAILS as usize);
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            MAX_CONSECUTIVE_FAST_FAILS as usize
+        );
         assert_eq!(feeder.shared.lock().unwrap().target, None);
 
         feeder.stop();
@@ -855,7 +926,10 @@ mod tests {
     #[test]
     fn on_lost_runs_unlocked_and_handles_spawn_none_without_deadlock() {
         use std::sync::atomic::AtomicUsize;
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_nl_{nanos}"));
         fs::create_dir_all(&td).unwrap();
         let fifo = td.join("nl.yuv");
@@ -887,7 +961,11 @@ mod tests {
             Some(on_lost),
         ));
         *slot_holder.lock().unwrap() = Some(Arc::clone(&feeder));
-        let _reader = fs::OpenOptions::new().read(true).custom_flags(0).open(&fifo).unwrap();
+        let _reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0)
+            .open(&fifo)
+            .unwrap();
         feeder.set_target(Some(7));
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -904,7 +982,10 @@ mod tests {
     #[test]
     fn mobile_feeder_aligns_partial_pcm_and_unblocks_stop_promptly() {
         use std::io::Write;
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_mob_{nanos}"));
         fs::create_dir_all(&td).unwrap();
         let mk_fifo = |name: &str| {
@@ -934,9 +1015,21 @@ mod tests {
             on_mobile_lost: None,
         });
 
-        let _v_reader = fs::OpenOptions::new().read(true).custom_flags(0).open(&mv).unwrap();
-        let mut a_reader = fs::OpenOptions::new().read(true).custom_flags(0).open(&ma).unwrap();
-        let mut br_writer = fs::OpenOptions::new().write(true).custom_flags(0).open(&ba).unwrap();
+        let _v_reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0)
+            .open(&mv)
+            .unwrap();
+        let mut a_reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0)
+            .open(&ma)
+            .unwrap();
+        let mut br_writer = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0)
+            .open(&ba)
+            .unwrap();
         // Write 5 bytes (non-4-byte aligned): pump must emit 4-byte aligned frames first!
         br_writer.write_all(&[1, 2, 3, 4, 5]).unwrap();
         let mut out_pcm = [0u8; 4];
@@ -946,6 +1039,150 @@ mod tests {
         // Unblock & verify stop completes even before stopping=true when reader exits
         drop(a_reader);
         mf.stop();
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn mobile_bridge_args_include_overwrite_flag_for_existing_audio_fifo() {
+        let args = build_mobile_bridge_args(&MobileBridgeArgs {
+            scrcpy_mkv: PathBuf::from("/tmp/scrcpy.mkv"),
+            bridge_audio: PathBuf::from("/tmp/bridge_a.pcm"),
+            vaapi_device: None,
+            out_w: 1920,
+            out_h: 972,
+            fit_mode: "contain".into(),
+            pad_top: true,
+            ff_env: vec![],
+        });
+        assert!(args.iter().any(|a| a == "-y"));
+        assert!(args.ends_with(&["-f".into(), "s16le".into(), "/tmp/bridge_a.pcm".into()]));
+    }
+
+    #[test]
+    fn mobile_feeder_bridges_mkv_through_existing_audio_fifo() {
+        use std::sync::atomic::AtomicUsize;
+        let ff = resolve_ffmpeg_bin();
+        assert!(ff.exists(), "ffmpeg required at {}", ff.display());
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let td = std::env::temp_dir().join(format!("tuckfeed_mob_bridge_{nanos}"));
+        fs::create_dir_all(&td).unwrap();
+        let mk_fifo = |name: &str| {
+            let p = td.join(name);
+            let cp = CString::new(p.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cp.as_ptr(), 0o600) }, 0);
+            p
+        };
+        let sc_mkv = mk_fifo("scrcpy.mkv");
+        let mv = mk_fifo("mobile_v.yuv");
+        let ma = mk_fifo("mobile_a.pcm");
+        let ba = mk_fifo("bridge_a.pcm");
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let lost_hits = Arc::new(AtomicUsize::new(0));
+        let lost_cb = Arc::clone(&lost_hits);
+        let ff_env = crate::pipeline::build_ffmpeg_env();
+
+        let mut producer = Command::new(&ff)
+            .args([
+                "-y",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=30:duration=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-f",
+                "matroska",
+            ])
+            .arg(&sc_mkv)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let mut mf = MobilePipeFeeder::start(MobileFeedConfig {
+            scrcpy_mkv_pipe: sc_mkv,
+            video_pipe: mv.clone(),
+            audio_pipe: ma.clone(),
+            bridge_audio_pipe: ba,
+            vaapi_device: None,
+            out_w: 64,
+            out_h: 36,
+            fit_mode: "contain".into(),
+            pad_top: false,
+            ff_env,
+            stopping: Arc::clone(&stopping),
+            on_mobile_lost: Some(Arc::new(move || {
+                lost_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        });
+        mf.set_active(true);
+
+        let mut v_reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0)
+            .open(&mv)
+            .unwrap();
+        let mut a_reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0)
+            .open(&ma)
+            .unwrap();
+
+        let frame_len = (64 * 36 * 3) / 2;
+        let mut v_buf = vec![0u8; frame_len];
+        let mut saw_non_black = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            v_reader.read_exact(&mut v_buf).unwrap();
+            if v_buf[..64 * 36].iter().any(|&y| y != 0x10) {
+                saw_non_black = true;
+                break;
+            }
+        }
+        assert!(
+            saw_non_black,
+            "expected decoded mobile video frame, got only black frames"
+        );
+
+        let mut a_buf = [0u8; 3840];
+        let mut saw_audio = false;
+        while Instant::now() < deadline {
+            a_reader.read_exact(&mut a_buf).unwrap();
+            if a_buf.iter().any(|&b| b != 0) {
+                saw_audio = true;
+                break;
+            }
+        }
+        assert!(
+            saw_audio,
+            "expected decoded mobile PCM audio, got only silence"
+        );
+        assert_eq!(lost_hits.load(Ordering::SeqCst), 0);
+
+        drop(v_reader);
+        drop(a_reader);
+        mf.stop();
+        terminate_child(&mut producer, "test-mkv-producer");
         let _ = fs::remove_dir_all(&td);
     }
 }
