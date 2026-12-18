@@ -28,19 +28,25 @@ use std::time::Duration;
 fn validate_char_device(path: &Path, pat: &Regex, label: &str) -> Result<()> {
     let raw = path.to_string_lossy();
     if !pat.is_match(&raw) {
-        return Err(TuckError::Validation(format!("Invalid {label} path: {raw}")));
+        return Err(TuckError::Validation(format!(
+            "Invalid {label} path: {raw}"
+        )));
     }
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| TuckError::Validation(format!("Missing {label} {raw}: {e}")))?;
     if meta.file_type().is_symlink() || !meta.file_type().is_char_device() {
-        return Err(TuckError::Validation(format!("{raw} is not a character device")));
+        return Err(TuckError::Validation(format!(
+            "{raw} is not a character device"
+        )));
     }
     Ok(())
 }
 
 fn validate_pulse_name(name: &str, label: &str) -> Result<()> {
     if !pulse_source_regex().is_match(name) {
-        return Err(TuckError::Validation(format!("Invalid {label} name: {name}")));
+        return Err(TuckError::Validation(format!(
+            "Invalid {label} name: {name}"
+        )));
     }
     Ok(())
 }
@@ -55,7 +61,10 @@ pub fn build_ffmpeg_env_for(ffmpeg_bin: &Path) -> Vec<(String, String)> {
         };
         vec![
             ("LD_LIBRARY_PATH".to_string(), ld_val),
-            ("LIBVA_DRIVERS_PATH".to_string(), SNAP_LIBVA_DRIVERS_DIR.to_string()),
+            (
+                "LIBVA_DRIVERS_PATH".to_string(),
+                SNAP_LIBVA_DRIVERS_DIR.to_string(),
+            ),
         ]
     } else {
         Vec::new()
@@ -68,7 +77,9 @@ pub fn build_ffmpeg_env() -> Vec<(String, String)> {
 
 pub fn resolve_encoder(ffmpeg_bin: &Path, requested: &str, vaapi_device: &Path) -> Result<String> {
     if !ALLOWED_ENCODERS.contains(&requested) {
-        return Err(TuckError::Validation(format!("Unsupported --encoder: {requested}")));
+        return Err(TuckError::Validation(format!(
+            "Unsupported --encoder: {requested}"
+        )));
     }
     match requested {
         "vaapi" => return Ok("h264_vaapi".into()),
@@ -104,7 +115,8 @@ pub fn resolve_encoder(ffmpeg_bin: &Path, requested: &str, vaapi_device: &Path) 
         return Ok("libx264".into());
     }
     Err(TuckError::Validation(
-        "No supported H.264 encoder found in FFmpeg (h264_vaapi, h264_nvenc, h264_qsv, libx264)".into(),
+        "No supported H.264 encoder found in FFmpeg (h264_vaapi, h264_nvenc, h264_qsv, libx264)"
+            .into(),
     ))
 }
 
@@ -114,9 +126,9 @@ pub fn list_pulse_sources(ffmpeg_bin: &Path) -> Result<Vec<String>> {
     for (k, v) in build_ffmpeg_env_for(ffmpeg_bin) {
         cmd.env(k, v);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| TuckError::Validation(format!("Failed to query Pulse sources via FFmpeg: {e}")))?;
+    let out = cmd.output().map_err(|e| {
+        TuckError::Validation(format!("Failed to query Pulse sources via FFmpeg: {e}"))
+    })?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -129,25 +141,32 @@ pub fn list_pulse_sources(ffmpeg_bin: &Path) -> Result<Vec<String>> {
             continue;
         }
         if let Some(tok) = trimmed.split_whitespace().next()
-            && pulse_source_regex().is_match(tok) && (tok.contains('.') || tok == "default") {
-                sources.push(tok.to_string());
-            }
+            && pulse_source_regex().is_match(tok)
+            && (tok.contains('.') || tok == "default")
+        {
+            sources.push(tok.to_string());
+        }
     }
     Ok(sources)
 }
 
 pub fn detect_default_sink_monitor(sources: &[String]) -> Result<String> {
-    if let Ok(out) = Command::new("wpctl").args(["inspect", "@DEFAULT_AUDIO_SINK@"]).output() {
+    if let Ok(out) = Command::new("wpctl")
+        .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+    {
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
-            if line.contains("node.name") && line.contains('=')
-                && let Some((_, rhs)) = line.split_once('=') {
-                    let node = rhs.trim().trim_matches('"');
-                    let candidate = format!("{node}.monitor");
-                    if sources.contains(&candidate) && pulse_source_regex().is_match(&candidate) {
-                        return Ok(candidate);
-                    }
+            if line.contains("node.name")
+                && line.contains('=')
+                && let Some((_, rhs)) = line.split_once('=')
+            {
+                let node = rhs.trim().trim_matches('"');
+                let candidate = format!("{node}.monitor");
+                if sources.contains(&candidate) && pulse_source_regex().is_match(&candidate) {
+                    return Ok(candidate);
                 }
+            }
         }
     }
     sources
@@ -169,14 +188,23 @@ pub fn detect_non_bt_mic(sources: &[String]) -> Result<String> {
         .find(|s| !s.starts_with("bluez_input.") && !s.ends_with(".monitor"))
         .cloned()
         .ok_or_else(|| {
-            TuckError::Validation("No non-Bluetooth microphone found (pass --mic-source explicitly)".into())
+            TuckError::Validation(
+                "No non-Bluetooth microphone found (pass --mic-source explicitly)".into(),
+            )
         })
 }
 
-pub fn resolve_stream_resolution(requested: &str, mode: &str, screen_w: u32, screen_h: u32) -> Result<String> {
+pub fn resolve_stream_resolution(
+    requested: &str,
+    mode: &str,
+    screen_w: u32,
+    screen_h: u32,
+) -> Result<String> {
     if requested != "auto" {
         if !ALLOWED_RESOLUTIONS.contains(&requested) {
-            return Err(TuckError::Validation(format!("Unsupported resolution: {requested}")));
+            return Err(TuckError::Validation(format!(
+                "Unsupported resolution: {requested}"
+            )));
         }
         if mode == "screen" {
             let (rw, rh) = parse_resolution(requested)?;
@@ -201,7 +229,10 @@ pub fn resolve_stream_resolution(requested: &str, mode: &str, screen_w: u32, scr
 }
 
 pub fn default_bitrate_kbps(resolution: &str, fps: u32) -> u32 {
-    let w = resolution.split_once('x').and_then(|(w, _)| w.parse::<u32>().ok()).unwrap_or(1280);
+    let w = resolution
+        .split_once('x')
+        .and_then(|(w, _)| w.parse::<u32>().ok())
+        .unwrap_or(1280);
     if w >= 1920 {
         if fps >= 60 { 5000 } else { 4500 }
     } else if fps >= 60 {
@@ -228,7 +259,10 @@ pub fn banner_bar_cam_layout_enabled(opts: &StreamOptions) -> bool {
 
 pub fn cam_overlay_expr(opts: &StreamOptions, height: u32) -> String {
     let margin_x = 16;
-    let bar_offset = if (opts.mode == "pipe" || opts.mode == "v4l2") && opts.fit_mode == "contain" && opts.use_banners {
+    let bar_offset = if (opts.mode == "pipe" || opts.mode == "v4l2")
+        && opts.fit_mode == "contain"
+        && opts.use_banners
+    {
         banner_bar_height(height)
     } else {
         0
@@ -251,7 +285,9 @@ pub fn build_scrcpy_command(opts: &StreamOptions, pipe_path: Option<&Path>) -> R
         "--video-codec=h264".into(),
         format!("--max-fps={}", opts.fps),
         "--video-bit-rate=8M".into(),
-        format!("--video-codec-options=i-frame-interval=2,repeat-previous-frame-after={frame_interval_us}"),
+        format!(
+            "--video-codec-options=i-frame-interval=2,repeat-previous-frame-after={frame_interval_us}"
+        ),
         "--audio-source=playback".into(),
         "--audio-dup".into(),
         "--audio-codec=aac".into(),
@@ -268,14 +304,18 @@ pub fn build_scrcpy_command(opts: &StreamOptions, pipe_path: Option<&Path>) -> R
 
     if let Some(serial) = &opts.adb_serial {
         if !adb_serial_regex().is_match(serial) {
-            return Err(TuckError::Validation(format!("Invalid ADB serial: {serial}")));
+            return Err(TuckError::Validation(format!(
+                "Invalid ADB serial: {serial}"
+            )));
         }
         cmd.push(format!("--serial={serial}"));
     }
 
     match opts.mode.as_str() {
         "pipe" => {
-            let p = pipe_path.ok_or_else(|| TuckError::Validation("pipe_path required when --mode=pipe".into()))?;
+            let p = pipe_path.ok_or_else(|| {
+                TuckError::Validation("pipe_path required when --mode=pipe".into())
+            })?;
             cmd.push("--record-format=mkv".into());
             cmd.push(format!("--record={}", p.display()));
             if opts.no_preview {
@@ -285,10 +325,9 @@ pub fn build_scrcpy_command(opts: &StreamOptions, pipe_path: Option<&Path>) -> R
             }
         }
         "v4l2" => {
-            let dev = opts
-                .v4l2_device
-                .as_ref()
-                .ok_or_else(|| TuckError::Validation("--v4l2-device required with --mode=v4l2".into()))?;
+            let dev = opts.v4l2_device.as_ref().ok_or_else(|| {
+                TuckError::Validation("--v4l2-device required with --mode=v4l2".into())
+            })?;
             cmd.push(format!("--v4l2-sink={}", dev.display()));
             if opts.no_preview {
                 cmd.push("--no-video-playback".into());
@@ -394,9 +433,15 @@ fn build_fit_chain(
     }
 }
 
-pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp: &FfmpegBuildInput<'_>) -> Result<Vec<String>> {
+pub fn build_ffmpeg_command(
+    opts: &StreamOptions,
+    targets: &[StreamTarget],
+    inp: &FfmpegBuildInput<'_>,
+) -> Result<Vec<String>> {
     if targets.is_empty() {
-        return Err(TuckError::Validation("At least one stream target is required".into()));
+        return Err(TuckError::Validation(
+            "At least one stream target is required".into(),
+        ));
     }
     let monitor_source = inp.monitor_source;
     let mic_source = inp.mic_source;
@@ -414,7 +459,10 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         )));
     }
     if !ALLOWED_FPS.contains(&opts.fps) {
-        return Err(TuckError::Validation(format!("Unsupported FPS: {}", opts.fps)));
+        return Err(TuckError::Validation(format!(
+            "Unsupported FPS: {}",
+            opts.fps
+        )));
     }
     if !(MIN_BITRATE_KBPS..=MAX_BITRATE_KBPS).contains(&opts.bitrate_kbps) {
         return Err(TuckError::Validation(format!(
@@ -422,13 +470,22 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         )));
     }
     if !matches!(opts.cam_pos.as_str(), "bar" | "br" | "bl" | "tr" | "tl") {
-        return Err(TuckError::Validation(format!("Invalid cam position: {}", opts.cam_pos)));
+        return Err(TuckError::Validation(format!(
+            "Invalid cam position: {}",
+            opts.cam_pos
+        )));
     }
     if !display_regex().is_match(&opts.display) {
-        return Err(TuckError::Validation(format!("Invalid X11 display string: {}", opts.display)));
+        return Err(TuckError::Validation(format!(
+            "Invalid X11 display string: {}",
+            opts.display
+        )));
     }
     if !ALLOWED_FIT_MODES.contains(&opts.fit_mode.as_str()) {
-        return Err(TuckError::Validation(format!("Unsupported --fit mode: {}", opts.fit_mode)));
+        return Err(TuckError::Validation(format!(
+            "Unsupported --fit mode: {}",
+            opts.fit_mode
+        )));
     }
 
     if let Some(m) = monitor_source {
@@ -454,14 +511,22 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
         loglevel.into(),
     ];
     if use_vaapi_hw {
-        cmd.extend(["-init_hw_device".into(), format!("vaapi=va:{}", opts.vaapi_device.display())]);
+        cmd.extend([
+            "-init_hw_device".into(),
+            format!("vaapi=va:{}", opts.vaapi_device.display()),
+        ]);
     } else if use_qsv_hw {
-        cmd.extend(["-init_hw_device".into(), format!("qsv=qsv:{}", opts.vaapi_device.display())]);
+        cmd.extend([
+            "-init_hw_device".into(),
+            format!("qsv=qsv:{}", opts.vaapi_device.display()),
+        ]);
     }
 
     let mut next_idx = 1usize;
     let mut pre_fitted_raw = false;
     let mut raw_mobile_audio_ref: Option<String> = None;
+    let mobile_raw_nv12 = use_vaapi_hw || use_qsv_hw;
+    let mobile_raw_pix_fmt = if mobile_raw_nv12 { "nv12" } else { "yuv420p" };
 
     match opts.mode.as_str() {
         "pipe" => {
@@ -477,7 +542,7 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
                     "-f".into(),
                     "rawvideo".into(),
                     "-pixel_format".into(),
-                    "yuv420p".into(),
+                    mobile_raw_pix_fmt.into(),
                     "-video_size".into(),
                     m_size,
                     "-i".into(),
@@ -497,7 +562,9 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
                 raw_mobile_audio_ref = Some("1:a".to_string());
                 next_idx = 2;
             } else {
-                let p = pipe_path.ok_or_else(|| TuckError::Validation("pipe_path required when --mode=pipe".into()))?;
+                let p = pipe_path.ok_or_else(|| {
+                    TuckError::Validation("pipe_path required when --mode=pipe".into())
+                })?;
                 if use_vaapi_hw {
                     cmd.extend([
                         "-hwaccel".into(),
@@ -519,10 +586,9 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             }
         }
         "v4l2" => {
-            let d = opts
-                .v4l2_device
-                .as_ref()
-                .ok_or_else(|| TuckError::Validation("--v4l2-device required when --mode=v4l2".into()))?;
+            let d = opts.v4l2_device.as_ref().ok_or_else(|| {
+                TuckError::Validation("--v4l2-device required when --mode=v4l2".into())
+            })?;
             cmd.extend([
                 "-f".into(),
                 "v4l2".into(),
@@ -593,7 +659,10 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
 
     let mut banner_bot_idx = None;
     let mut banner_bot_cam_idx = None;
-    if (opts.mode == "pipe" || opts.mode == "v4l2") && opts.fit_mode == "contain" && opts.use_banners {
+    if (opts.mode == "pipe" || opts.mode == "v4l2")
+        && opts.fit_mode == "contain"
+        && opts.use_banners
+    {
         cmd.extend([
             "-i".into(),
             opts.banner_bot_path.to_string_lossy().into_owned(),
@@ -688,8 +757,9 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
     } else if opts.mode == "pipe" {
         "0:a".to_string()
     } else {
-        let mon = monitor_source
-            .ok_or_else(|| TuckError::Validation("monitor_source required for v4l2/screen modes".into()))?;
+        let mon = monitor_source.ok_or_else(|| {
+            TuckError::Validation("monitor_source required for v4l2/screen modes".into())
+        })?;
         cmd.extend(["-f".into(), "pulse".into(), "-i".into(), mon.to_string()]);
         let r = format!("{next_idx}:a");
         next_idx += 1;
@@ -702,7 +772,9 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             mic_idx = Some(next_idx);
             cmd.extend(["-f".into(), "pulse".into(), "-i".into(), mic.to_string()]);
         } else if opts.enable_mic {
-            return Err(TuckError::Validation("Mic enabled but no mic source provided".into()));
+            return Err(TuckError::Validation(
+                "Mic enabled but no mic source provided".into(),
+            ));
         }
     }
 
@@ -710,51 +782,125 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
     let live_chain = if dynamic_cam {
         has_live_cam = true;
         let ci = cam_idx.unwrap();
-        let (nocam_chain, cam_base_chain) = if opts.mode == "pipe" || opts.mode == "v4l2" {
-            let nocam_fit = build_fit_chain("_v0", "0", opts, (rw, rh), banner_bot_idx, "nv12", pre_fitted_raw);
-            let cam_banner = if bar_cam_slot.is_some() {
-                banner_bot_cam_idx
+        if (opts.mode == "pipe" || opts.mode == "v4l2")
+            && opts.fit_mode == "contain"
+            && opts.use_banners
+            && let (Some(slot), Some(bi), Some(bi_cam)) =
+                (bar_cam_slot.as_ref(), banner_bot_idx, banner_bot_cam_idx)
+        {
+            let fps = opts.fps;
+            let bar_fps = fps.min(30);
+            let fg_prep = if pre_fitted_raw {
+                if mobile_raw_nv12 {
+                    format!("[0:v]fps={fps},split[_fg_0][_fg_1]")
+                } else {
+                    format!("[0:v]fps={fps},format=nv12,split[_fg_0][_fg_1]")
+                }
             } else {
-                banner_bot_idx
+                let game_h = rh - banner_bar_height(rh);
+                format!(
+                    "[0:v]fps={fps},scale={rw}:{game_h}:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
+                     pad={rw}:{game_h}:(ow-iw)/2:0:color=#000000,setsar=1,format=nv12,split[_fg_0][_fg_1]"
+                )
             };
-            let cam_fit = build_fit_chain("_v1", "1", opts, (rw, rh), cam_banner, "yuv420p", pre_fitted_raw);
-            (format!("{nocam_fit},format=nv12[live]"), format!("{cam_fit}[base_cam_src]"))
-        } else {
-            (
-                "[_v0]format=nv12[live]".to_string(),
-                "[_v1]format=yuv420p[base_cam_src]".to_string(),
-            )
-        };
-        let cam_overlay = if let Some(slot) = bar_cam_slot {
-            let bar_y = rh - banner_bar_height(rh) + slot.y;
-            let cam_x = slot.x;
-            if let Some(fi) = cam_frame_idx {
+            let cam_bar = if let Some(fi) = cam_frame_idx {
                 format!(
-                    "[{ci}:v]fps={},format=yuv420p[cam];\
-                     [base_cam_src][cam]overlay={cam_x}:{bar_y}:shortest=1[base_cam];\
+                    "[{bi_cam}:v]format=yuv420p,loop=loop=-1:size=1:start=0,fps={bar_fps}[_bot_1_bg];\
+                     [{ci}:v]format=yuv420p[cam];\
+                     [_bot_1_bg][cam]overlay={}:{}:shortest=1[bar_cam0];\
                      [{fi}:v]format=rgba[cam_frm];\
-                     [base_cam][cam_frm]overlay={cam_x}:{bar_y},format=nv12[live_cam]",
-                    opts.fps
+                     [bar_cam0][cam_frm]overlay={}:{},format=nv12,fps={fps}[_bot_1]",
+                    slot.x, slot.y, slot.x, slot.y
                 )
             } else {
                 format!(
+                    "[{bi_cam}:v]format=yuv420p,loop=loop=-1:size=1:start=0,fps={bar_fps}[_bot_1_bg];\
+                     [{ci}:v]format=yuv420p[cam];\
+                     [_bot_1_bg][cam]overlay={}:{}:shortest=1,format=nv12,fps={fps}[_bot_1]",
+                    slot.x, slot.y
+                )
+            };
+            format!(
+                "{fg_prep};\
+                 [{bi}:v]format=nv12,loop=loop=-1:size=1:start=0,fps={fps}[_bot_0];\
+                 [_fg_0][_bot_0]vstack=inputs=2:shortest=1,format=nv12[live];\
+                 {cam_bar};\
+                 [_fg_1][_bot_1]vstack=inputs=2:shortest=1,format=nv12[live_cam]"
+            )
+        } else {
+            let (nocam_chain, cam_base_chain) = if opts.mode == "pipe" || opts.mode == "v4l2" {
+                let nocam_fit = build_fit_chain(
+                    "_v0",
+                    "0",
+                    opts,
+                    (rw, rh),
+                    banner_bot_idx,
+                    "nv12",
+                    pre_fitted_raw,
+                );
+                let cam_banner = if bar_cam_slot.is_some() {
+                    banner_bot_cam_idx
+                } else {
+                    banner_bot_idx
+                };
+                let cam_fit = build_fit_chain(
+                    "_v1",
+                    "1",
+                    opts,
+                    (rw, rh),
+                    cam_banner,
+                    "yuv420p",
+                    pre_fitted_raw,
+                );
+                (
+                    format!("{nocam_fit},format=nv12[live]"),
+                    format!("{cam_fit}[base_cam_src]"),
+                )
+            } else {
+                (
+                    "[_v0]format=nv12[live]".to_string(),
+                    "[_v1]format=yuv420p[base_cam_src]".to_string(),
+                )
+            };
+            let cam_overlay = if let Some(slot) = bar_cam_slot {
+                let bar_y = rh - banner_bar_height(rh) + slot.y;
+                let cam_x = slot.x;
+                if let Some(fi) = cam_frame_idx {
+                    format!(
+                        "[{ci}:v]fps={},format=yuv420p[cam];\
+                         [base_cam_src][cam]overlay={cam_x}:{bar_y}:shortest=1[base_cam];\
+                         [{fi}:v]format=rgba[cam_frm];\
+                         [base_cam][cam_frm]overlay={cam_x}:{bar_y},format=nv12[live_cam]",
+                        opts.fps
+                    )
+                } else {
+                    format!(
+                        "[{ci}:v]fps={},format=yuv420p[cam];\
+                         [base_cam_src][cam]overlay={cam_x}:{bar_y}:shortest=1,format=nv12[live_cam]",
+                        opts.fps
+                    )
+                }
+            } else {
+                let pos = cam_overlay_expr(opts, rh);
+                format!(
                     "[{ci}:v]fps={},format=yuv420p[cam];\
-                     [base_cam_src][cam]overlay={cam_x}:{bar_y}:shortest=1,format=nv12[live_cam]",
+                     [base_cam_src][cam]overlay={pos}:shortest=1,format=nv12[live_cam]",
                     opts.fps
                 )
-            }
-        } else {
-            let pos = cam_overlay_expr(opts, rh);
-            format!(
-                "[{ci}:v]fps={},format=yuv420p[cam];\
-                 [base_cam_src][cam]overlay={pos}:shortest=1,format=nv12[live_cam]",
-                opts.fps
-            )
-        };
-        format!("[0:v]split[_v0][_v1];{nocam_chain};{cam_base_chain};{cam_overlay}")
+            };
+            format!("[0:v]split[_v0][_v1];{nocam_chain};{cam_base_chain};{cam_overlay}")
+        }
     } else if opts.mode == "pipe" || opts.mode == "v4l2" {
         let fg_fmt = if cam_idx.is_some() { "yuv420p" } else { "nv12" };
-        let fit_chain = build_fit_chain("0:v", "0", opts, (rw, rh), banner_bot_idx, fg_fmt, pre_fitted_raw);
+        let fit_chain = build_fit_chain(
+            "0:v",
+            "0",
+            opts,
+            (rw, rh),
+            banner_bot_idx,
+            fg_fmt,
+            pre_fitted_raw,
+        );
         if let Some(ci) = cam_idx {
             if let Some(slot) = bar_cam_slot {
                 let bar_y = rh - banner_bar_height(rh) + slot.y;
@@ -778,19 +924,24 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
                 }
             } else {
                 let pos = cam_overlay_expr(opts, rh);
-                format!("{fit_chain}[base];[{ci}:v]format=yuv420p[cam];[base][cam]overlay={pos}:shortest=1,format=nv12[live]")
+                format!(
+                    "{fit_chain}[base];[{ci}:v]format=yuv420p[cam];[base][cam]overlay={pos}:shortest=1,format=nv12[live]"
+                )
             }
         } else {
             format!("{fit_chain},format=nv12[live]")
         }
     } else if let Some(ci) = cam_idx {
         let pos = cam_overlay_expr(opts, rh);
-        format!("[0:v]format=yuv420p[base];[{ci}:v]format=yuv420p[cam];[base][cam]overlay={pos}:shortest=1,format=nv12[live]")
+        format!(
+            "[0:v]format=yuv420p[base];[{ci}:v]format=yuv420p[cam];[base][cam]overlay={pos}:shortest=1,format=nv12[live]"
+        )
     } else {
         "[0:v]format=nv12[live]".to_string()
     };
 
-    let start_live = (opts.mode == "pipe" || opts.mode == "v4l2") && (!opts.hide_on_switch || opts.no_preview);
+    let start_live =
+        (opts.mode == "pipe" || opts.mode == "v4l2") && (!opts.hide_on_switch || opts.no_preview);
     let v_out_op = if use_vaapi_hw || use_qsv_hw {
         "hwupload"
     } else {
@@ -809,7 +960,12 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
                 opts.fps
             )
         };
-        let slates = format!("{};{};{}", slate_node(si, "slate"), slate_node(ii, "intro"), slate_node(oi, "outro"));
+        let slates = format!(
+            "{};{};{}",
+            slate_node(si, "slate"),
+            slate_node(ii, "intro"),
+            slate_node(oi, "outro")
+        );
         let win_chain = if let Some(wi) = win_idx {
             format!(
                 ";[{wi}:v]scale={rw}:{rh}:flags=fast_bilinear:force_original_aspect_ratio=decrease,\
@@ -834,17 +990,27 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             None
         };
         let (init_map, init_vol) = if opts.intro_sec > 0.0 {
-            ("2".to_string(), if opts.keep_audio_on_brb { "1" } else { "0" })
+            (
+                "2".to_string(),
+                if opts.keep_audio_on_brb { "1" } else { "0" },
+            )
         } else {
             (
-                if start_live && opts.enable_cam && let Some(lc_idx) = live_cam_slot_idx {
+                if start_live
+                    && opts.enable_cam
+                    && let Some(lc_idx) = live_cam_slot_idx
+                {
                     lc_idx.to_string()
                 } else if start_live {
                     "0".to_string()
                 } else {
                     "1".to_string()
                 },
-                if start_live || opts.keep_audio_on_brb { "1" } else { "0" },
+                if start_live || opts.keep_audio_on_brb {
+                    "1"
+                } else {
+                    "0"
+                },
             )
         };
         let vflt = format!(
@@ -875,7 +1041,10 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
     };
     let audio_filter = if opts.privacy_shield {
         let asock = audio_sock.unwrap();
-        format!("{raw_audio};[amixout]volume@amute=volume={init_vol},azmq=b='ipc\\://{}'[a]", asock.display())
+        format!(
+            "{raw_audio};[amixout]volume@amute=volume={init_vol},azmq=b='ipc\\://{}'[a]",
+            asock.display()
+        )
     } else {
         format!("{raw_audio};[amixout]acopy[a]")
     };
@@ -905,7 +1074,10 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             cmd.extend(["-preset".into(), "p4".into(), "-rc".into(), "cbr".into()]);
         }
         "h264_qsv" => {
-            cmd.extend(["-qsv_device".into(), opts.vaapi_device.to_string_lossy().into_owned()]);
+            cmd.extend([
+                "-qsv_device".into(),
+                opts.vaapi_device.to_string_lossy().into_owned(),
+            ]);
         }
         _ => {
             cmd.extend([
@@ -978,18 +1150,26 @@ pub fn build_ffmpeg_command(opts: &StreamOptions, targets: &[StreamTarget], inp:
             ));
         }
         let tee_spec = tee_branches.join("|");
-        cmd.extend(["-flags".into(), "+global_header".into(), "-f".into(), "tee".into(), tee_spec]);
+        cmd.extend([
+            "-flags".into(),
+            "+global_header".into(),
+            "-f".into(),
+            "tee".into(),
+            tee_spec,
+        ]);
     }
     Ok(cmd)
 }
 
 pub fn verify_tls_endpoint(host: &str, port: u16, ca_file: &Path) -> Result<()> {
-    let ca_fd = File::open(ca_file)
-        .map_err(|e| TuckError::Validation(format!("Cannot open CA file {}: {e}", ca_file.display())))?;
+    let ca_fd = File::open(ca_file).map_err(|e| {
+        TuckError::Validation(format!("Cannot open CA file {}: {e}", ca_file.display()))
+    })?;
     let mut reader = BufReader::new(ca_fd);
     let mut roots = RootCertStore::empty();
     for cert_res in CertificateDer::pem_reader_iter(&mut reader) {
-        let cert = cert_res.map_err(|e| TuckError::Validation(format!("Invalid CA PEM cert: {e}")))?;
+        let cert =
+            cert_res.map_err(|e| TuckError::Validation(format!("Invalid CA PEM cert: {e}")))?;
         let _ = roots.add(cert);
     }
     // ring avoids cmake/aws-lc-rs build dependencies on dual-core hosts without system dev headers.
@@ -1018,8 +1198,11 @@ pub fn verify_tls_endpoint(host: &str, port: u16, ca_file: &Path) -> Result<()> 
             Err(e) => last_err = e.to_string(),
         }
     }
-    let tcp = connected
-        .ok_or_else(|| TuckError::Validation(format!("Ingest TLS connect failed for {host}:{port}: {last_err}")))?;
+    let tcp = connected.ok_or_else(|| {
+        TuckError::Validation(format!(
+            "Ingest TLS connect failed for {host}:{port}: {last_err}"
+        ))
+    })?;
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -1027,9 +1210,11 @@ pub fn verify_tls_endpoint(host: &str, port: u16, ca_file: &Path) -> Result<()> 
         .map_err(|e| TuckError::Validation(format!("TLS handshake setup failed: {e}")))?;
     let mut tls = StreamOwned::new(conn, tcp);
     while tls.conn.is_handshaking() {
-        tls.conn
-            .complete_io(&mut tls.sock)
-            .map_err(|e| TuckError::Validation(format!("Ingest TLS verification failed for {host}:{port}: {e}")))?;
+        tls.conn.complete_io(&mut tls.sock).map_err(|e| {
+            TuckError::Validation(format!(
+                "Ingest TLS verification failed for {host}:{port}: {e}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1078,9 +1263,13 @@ pub fn check_adb_device(expected_serial: Option<&str>) -> Result<String> {
         ));
     }
     if let Some(exp) = expected_serial
-        && !devices.iter().any(|d| d.split_whitespace().next() == Some(exp))
+        && !devices
+            .iter()
+            .any(|d| d.split_whitespace().next() == Some(exp))
     {
-        return Err(TuckError::Validation(format!("ADB device '{exp}' not found")));
+        return Err(TuckError::Validation(format!(
+            "ADB device '{exp}' not found"
+        )));
     }
     Ok(devices[0].to_string())
 }
@@ -1126,7 +1315,9 @@ fn detect_cam_capture_size(ffmpeg_bin: &Path, cam_device: &Path, prefer_hd: bool
 
 pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<PreflightResult> {
     if targets.is_empty() {
-        return Err(TuckError::Validation("At least one stream target is required".into()));
+        return Err(TuckError::Validation(
+            "At least one stream target is required".into(),
+        ));
     }
     let ffmpeg_bin = resolve_ffmpeg_bin();
     if !ffmpeg_bin.exists() {
@@ -1185,15 +1376,32 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
     let mut banner_bot_cam_path = None;
     let mut cam_slot = None;
     let mut cam_frame_path = None;
-    if (opts.mode == "pipe" || opts.mode == "v4l2") && opts.fit_mode == "contain" && opts.use_banners {
-        let brand = load_brand_config(&opts.ad_dir, opts.brand_title.as_deref(), &opts.brand_socials);
-        ensure_banner_image(&opts.banner_bot_path, &opts.resolution, &opts.ad_dir, &brand)?;
+    if (opts.mode == "pipe" || opts.mode == "v4l2")
+        && opts.fit_mode == "contain"
+        && opts.use_banners
+    {
+        let brand = load_brand_config(
+            &opts.ad_dir,
+            opts.brand_title.as_deref(),
+            &opts.brand_socials,
+        );
+        ensure_banner_image(
+            &opts.banner_bot_path,
+            &opts.resolution,
+            &opts.ad_dir,
+            &brand,
+        )?;
         if banner_bar_cam_layout_enabled(opts) {
             let gen_dir = crate::config::generated_assets_dir();
             let bcam_path = gen_dir.join("banner_bot_cam.png");
             let frame_path = gen_dir.join("cam_frame.png");
-            let (_, slot) =
-                ensure_banner_with_cam(&bcam_path, &frame_path, &opts.resolution, &opts.ad_dir, &brand)?;
+            let (_, slot) = ensure_banner_with_cam(
+                &bcam_path,
+                &frame_path,
+                &opts.resolution,
+                &opts.ad_dir,
+                &brand,
+            )?;
             println!(
                 "[ok] Bottom bar: borderless brand strip + face cam ({}x{} @ {},{}) ready",
                 slot.w, slot.h, slot.x, slot.y
@@ -1218,10 +1426,9 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
         "320x240".into()
     };
     if opts.mode == "v4l2" {
-        let dev = opts
-            .v4l2_device
-            .as_ref()
-            .ok_or_else(|| TuckError::Validation("--v4l2-device required with --mode=v4l2".into()))?;
+        let dev = opts.v4l2_device.as_ref().ok_or_else(|| {
+            TuckError::Validation("--v4l2-device required with --mode=v4l2".into())
+        })?;
         validate_char_device(dev, dev_video_regex(), "v4l2-device")?;
     }
 
@@ -1241,7 +1448,11 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
             return Err(TuckError::Validation(format!(
                 "scrcpy at {} failed to execute: {}",
                 scrcpy.display(),
-                if err_detail.is_empty() { sc_out.status.to_string() } else { err_detail }
+                if err_detail.is_empty() {
+                    sc_out.status.to_string()
+                } else {
+                    err_detail
+                }
             )));
         }
         check_adb_device(opts.adb_serial.as_deref())?;
@@ -1254,7 +1465,10 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
             println!("[ok] Broadcast target [{}]: TLS verified", target.name);
         } else {
             verify_tcp_endpoint(&target.host, target.port)?;
-            println!("[ok] Broadcast target [{}]: RTMP reachable (unencrypted)", target.name);
+            println!(
+                "[ok] Broadcast target [{}]: RTMP reachable (unencrypted)",
+                target.name
+            );
         }
     }
 
@@ -1273,7 +1487,9 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
             None => detect_default_sink_monitor(&sources)?,
         };
         if !sources.contains(&mon) {
-            return Err(TuckError::Validation(format!("Audio monitor '{mon}' not found")));
+            return Err(TuckError::Validation(format!(
+                "Audio monitor '{mon}' not found"
+            )));
         }
         println!("[ok] Audio: System output monitor ready");
         Some(mon)
@@ -1285,7 +1501,9 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
             None => detect_non_bt_mic(&sources)?,
         };
         if !sources.contains(&m) {
-            return Err(TuckError::Validation("Requested microphone source not found".into()));
+            return Err(TuckError::Validation(
+                "Requested microphone source not found".into(),
+            ));
         }
         println!("[ok] Mic: Enabled");
         Some(m)
@@ -1310,12 +1528,18 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
         "[ok] Camera: {}",
         if opts.enable_cam {
             if let Some(slot) = &cam_slot {
-                format!("ON (bottom bar {}x{} @ {},{}, capture {cam_capture_size})", slot.w, slot.h, slot.x, slot.y)
+                format!(
+                    "ON (bottom bar {}x{} @ {},{}, capture {cam_capture_size})",
+                    slot.w, slot.h, slot.x, slot.y
+                )
             } else {
                 format!("ON (pos={}, capture {cam_capture_size})", opts.cam_pos)
             }
         } else if cam_available {
-            format!("OFF (ready on {}, press [c] in terminal to toggle)", opts.cam_device.display())
+            format!(
+                "OFF (ready on {}, press [c] in terminal to toggle)",
+                opts.cam_device.display()
+            )
         } else {
             "Unavailable (no camera device)".into()
         }
@@ -1323,7 +1547,9 @@ pub fn run_preflight(opts: &StreamOptions, targets: &[StreamTarget]) -> Result<P
     if opts.hide_on_switch {
         println!("[ok] Privacy guard: STRICT (auto Coming Soon on window/terminal switch)");
     } else {
-        println!("[ok] Scene control: * pinned (Mobile pipe stays live; windows [3-9] hide if covered by terminal)");
+        println!(
+            "[ok] Scene control: * pinned (Mobile pipe stays live; windows [3-9] hide if covered by terminal)"
+        );
     }
     Ok(PreflightResult {
         monitor,
@@ -1350,10 +1576,16 @@ pub unsafe fn apply_pdeathsig_pre_exec(cmd: &mut Command) {
 }
 
 pub fn default_lock_dir() -> PathBuf {
-    if let Some(runtime) = std::env::var("XDG_RUNTIME_DIR").ok().filter(|v| !v.is_empty()) {
+    if let Some(runtime) = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
         PathBuf::from(runtime).join("tuckfeed-lock")
     } else {
-        home_dir().join(".local").join("share").join("tuckfeed-lock")
+        home_dir()
+            .join(".local")
+            .join("share")
+            .join("tuckfeed-lock")
     }
 }
 
@@ -1369,15 +1601,26 @@ impl InstanceLock {
         let lock_path = target_dir.join("tuckfeed.lock");
         let cpath = CString::new(lock_path.to_string_lossy().as_bytes())
             .map_err(|_| TuckError::Validation("Invalid lock path".into()))?;
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW, 0o600) };
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW,
+                0o600,
+            )
+        };
         if fd < 0 {
-            return Err(TuckError::Runtime(format!("Unable to open lock file {}", lock_path.display())));
+            return Err(TuckError::Runtime(format!(
+                "Unable to open lock file {}",
+                lock_path.display()
+            )));
         }
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             unsafe {
                 libc::close(fd);
             }
-            return Err(TuckError::Validation("Another TuckFeed session is already running".into()));
+            return Err(TuckError::Validation(
+                "Another TuckFeed session is already running".into(),
+            ));
         }
         let pid_str = format!("{}\n", std::process::id());
         unsafe {
@@ -1511,7 +1754,9 @@ mod tests {
         assert!(joined.contains("streamselect@privacy=inputs=5:map=2"));
         assert!(joined.contains("flags=fast_bilinear:force_original_aspect_ratio=decrease"));
         assert!(joined.contains("[0:a]volume@agame=volume=1[ag];[7:a]volume@amic=volume=1[am];[ag][am]amix=inputs=2:duration=longest:normalize=0[amixout]"));
-        assert!(joined.contains("[6:v]format=yuv420p[cam];[base][cam]overlay=W-w-16:16:shortest=1,format=nv12[live]"));
+        assert!(joined.contains(
+            "[6:v]format=yuv420p[cam];[base][cam]overlay=W-w-16:16:shortest=1,format=nv12[live]"
+        ));
 
         // Local session recording adds crash-safe MPEG-TS segment tee branch alongside Kick RTMPS
         let rec_cmd = build_ffmpeg_command(
@@ -1542,7 +1787,9 @@ mod tests {
         let rec_joined = rec_cmd.join(" ");
         assert!(rec_joined.contains("-f tee"));
         assert!(rec_joined.contains("[f=segment:segment_time=20:segment_format=mpegts:reset_timestamps=1:segment_list=/tmp/tuckfeed_sess_1/segments.csv:segment_list_type=csv:segment_list_flags=+live:onfail=ignore]/tmp/tuckfeed_sess_1/seg_%05d.ts"));
-        assert!(rec_joined.contains("[f=flv]rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_test_12345678|"));
+        assert!(rec_joined.contains(
+            "[f=flv]rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_test_12345678|"
+        ));
 
         // Multi-target Kick + YouTube uses FFmpeg tee muxer + libx264 fallback
         let yt_target = StreamTarget {
@@ -1616,7 +1863,10 @@ mod tests {
 
     #[test]
     fn instance_lock_prevents_concurrent_runs() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_lock_{nanos}"));
         let l1 = InstanceLock::acquire(Some(&td)).unwrap();
         assert!(InstanceLock::acquire(Some(&td)).is_err());
@@ -1672,8 +1922,8 @@ mod tests {
         let joined = cmd.join(" ");
         assert!(joined.contains("streamselect@privacy=inputs=6:map=2"));
         assert!(joined.contains("-video_size 288x162 -i /run/user/1000/cam.yuv"));
-        assert!(joined.contains("overlay=1130:902:shortest=1[base_cam]"));
-        assert!(joined.contains("[base_cam][cam_frm]overlay=1130:902,format=nv12[live_cam]"));
+        assert!(joined.contains("overlay=1130:16:shortest=1[bar_cam0]"));
+        assert!(joined.contains("[bar_cam0][cam_frm]overlay=1130:16,format=nv12,fps=60[_bot_1]"));
 
         // Non-contain fit mode falls back cleanly to corner overlay instead of bar slot.
         opts.fit_mode = "blur".into();
@@ -1702,7 +1952,11 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(blur_cmd.join(" ").contains("overlay=W-w-16:H-h-16:shortest=1,format=nv12[live]"));
+        assert!(
+            blur_cmd
+                .join(" ")
+                .contains("overlay=W-w-16:H-h-16:shortest=1,format=nv12[live]")
+        );
     }
 
     #[test]

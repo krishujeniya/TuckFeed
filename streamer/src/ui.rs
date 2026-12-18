@@ -7,7 +7,9 @@ use crate::config::{
     prepare_session_dir, redact_secrets, resolve_default_config_path, resolve_kick_clipper_bin,
     runtime_temp_base, scene_label, stream_key_regex,
 };
-use crate::feeder::{CamFeedConfig, CamPipeFeeder, MobileFeedConfig, MobilePipeFeeder, WindowPipeFeeder};
+use crate::feeder::{
+    CamFeedConfig, CamPipeFeeder, MobileFeedConfig, MobilePipeFeeder, WindowPipeFeeder,
+};
 use crate::pipeline::{
     FfmpegBuildInput, InstanceLock, PreflightResult, apply_pdeathsig_pre_exec,
     build_ffmpeg_command, build_ffmpeg_env, build_scrcpy_command, default_bitrate_kbps,
@@ -107,7 +109,16 @@ fn drain_escape_sequence(tty_fd: i32) {
         tv_sec: 0,
         tv_usec: 20_000,
     };
-    if unsafe { libc::select(tty_fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv) } <= 0 {
+    if unsafe {
+        libc::select(
+            tty_fd + 1,
+            &mut rfds,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut tv,
+        )
+    } <= 0
+    {
         return;
     }
     if unsafe { libc::read(tty_fd, (&mut first as *mut u8).cast(), 1) } <= 0 {
@@ -126,7 +137,16 @@ fn drain_escape_sequence(tty_fd: i32) {
             tv_sec: 0,
             tv_usec: 10_000,
         };
-        if unsafe { libc::select(tty_fd + 1, &mut rfds2, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv2) } <= 0 {
+        if unsafe {
+            libc::select(
+                tty_fd + 1,
+                &mut rfds2,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut tv2,
+            )
+        } <= 0
+        {
             break;
         }
         let mut b = 0u8;
@@ -147,24 +167,29 @@ pub struct KeyListener {
 }
 
 impl KeyListener {
-    pub fn start_with_fd(stopping: Arc<AtomicBool>, fd: Option<i32>, on_key: Arc<dyn Fn(char) + Send + Sync>) -> Self {
+    pub fn start_with_fd(
+        stopping: Arc<AtomicBool>,
+        fd: Option<i32>,
+        on_key: Arc<dyn Fn(char) + Send + Sync>,
+    ) -> Self {
         let mut old_termios = None;
         let mut active_fd = None;
 
         if let Some(raw_fd) = fd
-            && unsafe { libc::isatty(raw_fd) } == 1 {
-                let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-                if unsafe { libc::tcgetattr(raw_fd, &mut orig) } == 0 {
-                    let mut raw = orig;
-                    raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-                    raw.c_cc[libc::VMIN] = 1;
-                    raw.c_cc[libc::VTIME] = 0;
-                    if unsafe { libc::tcsetattr(raw_fd, libc::TCSAFLUSH, &raw) } == 0 {
-                        old_termios = Some(orig);
-                        active_fd = Some(raw_fd);
-                    }
+            && unsafe { libc::isatty(raw_fd) } == 1
+        {
+            let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(raw_fd, &mut orig) } == 0 {
+                let mut raw = orig;
+                raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+                raw.c_cc[libc::VMIN] = 1;
+                raw.c_cc[libc::VTIME] = 0;
+                if unsafe { libc::tcsetattr(raw_fd, libc::TCSAFLUSH, &raw) } == 0 {
+                    old_termios = Some(orig);
+                    active_fd = Some(raw_fd);
                 }
             }
+        }
 
         let handle = active_fd.map(|tty_fd| {
             let stop_c = Arc::clone(&stopping);
@@ -180,7 +205,13 @@ impl KeyListener {
                         tv_usec: 100_000,
                     };
                     let ready = unsafe {
-                        libc::select(tty_fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv)
+                        libc::select(
+                            tty_fd + 1,
+                            &mut rfds,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            &mut tv,
+                        )
                     };
                     if ready <= 0 {
                         continue;
@@ -366,9 +397,15 @@ impl SessionLogger {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&events_path)
-            .map_err(|e| TuckError::Runtime(format!("Failed creating {}: {e}", events_path.display())))?;
-        fs::set_permissions(&events_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| TuckError::Runtime(format!("Failed chmod 600 on {}: {e}", events_path.display())))?;
+            .map_err(|e| {
+                TuckError::Runtime(format!("Failed creating {}: {e}", events_path.display()))
+            })?;
+        fs::set_permissions(&events_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            TuckError::Runtime(format!(
+                "Failed chmod 600 on {}: {e}",
+                events_path.display()
+            ))
+        })?;
 
         let logger = Self {
             dir: sess_dir,
@@ -484,7 +521,10 @@ impl AutoClipManager {
     }
 
     pub fn set_enabled(&self, enable: bool) -> std::result::Result<bool, String> {
-        let mut guard = self.child.lock().map_err(|_| "Auto-clipper lock error".to_string())?;
+        let mut guard = self
+            .child
+            .lock()
+            .map_err(|_| "Auto-clipper lock error".to_string())?;
         if enable {
             if let Some(ch) = guard.as_mut()
                 && matches!(ch.try_wait(), Ok(None))
@@ -542,7 +582,9 @@ impl AutoClipManager {
 
     pub fn prune_idle_segments(&self, keep_recent: usize) {
         if let Ok(mut guard) = self.child.lock()
-            && guard.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+            && guard
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
         {
             return;
         }
@@ -648,7 +690,8 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         on_outro_done,
     } = ctx;
     let use_ansi = io::stdout().is_terminal();
-    let start_live = (opts.mode == "pipe" || opts.mode == "v4l2") && (!opts.hide_on_switch || opts.no_preview);
+    let start_live =
+        (opts.mode == "pipe" || opts.mode == "v4l2") && (!opts.hide_on_switch || opts.no_preview);
     let mut cam_enabled = opts.enable_cam && cam_available && cam_feeder.is_some();
     let mut game_audio_on = true;
     let mut mic_on = opts.enable_mic && mic_available;
@@ -698,7 +741,8 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
     let init_snap = inspector.snapshot(None);
     let mut known_terminals: HashSet<u32> = init_snap.terminal_windows.into_iter().collect();
     let mut terminal_latched = false;
-    let auto_clip_supported = auto_clip_mgr.is_some() && (auto_clip_on || AutoClipManager::is_available());
+    let auto_clip_supported =
+        auto_clip_mgr.is_some() && (auto_clip_on || AutoClipManager::is_available());
 
     let current_toggles = |cam_on: bool, aud_on: bool, m_on: bool, clip_on: bool| LiveToggles {
         cam: if cam_available && cam_feeder.is_some() {
@@ -708,7 +752,11 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         },
         audio: aud_on,
         mic: if mic_available { Some(m_on) } else { None },
-        auto_clip: if auto_clip_supported { Some(clip_on) } else { None },
+        auto_clip: if auto_clip_supported {
+            Some(clip_on)
+        } else {
+            None
+        },
     };
 
     if handshake_ok
@@ -742,7 +790,11 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         }
     }
 
-    let mut current_scene: i16 = if handshake_ok { i16::from(ready_scene) } else { -1 };
+    let mut current_scene: i16 = if handshake_ok {
+        i16::from(ready_scene)
+    } else {
+        -1
+    };
     let mut last_audio_on = ready_audio;
     let mut last_refresh = Instant::now();
     let mut last_prune = Instant::now();
@@ -779,7 +831,10 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
                     game_audio_on = !game_audio_on;
                     let _ = ctrl.set_game_audio(game_audio_on);
                     mark_flash = Some((
-                        format!("Stream Audio {}", if game_audio_on { "ON" } else { "MUTED" }),
+                        format!(
+                            "Stream Audio {}",
+                            if game_audio_on { "ON" } else { "MUTED" }
+                        ),
                         Instant::now() + Duration::from_secs(2),
                     ));
                 }
@@ -804,7 +859,10 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
                             Ok(state) => {
                                 auto_clip_on = state;
                                 mark_flash = Some((
-                                    format!("Auto-Clipper {}", if state { "ON (agy)" } else { "OFF" }),
+                                    format!(
+                                        "Auto-Clipper {}",
+                                        if state { "ON (agy)" } else { "OFF" }
+                                    ),
                                     Instant::now() + Duration::from_secs(2),
                                 ));
                             }
@@ -885,7 +943,8 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
             ));
         }
 
-        if !opts.record_session && !auto_clip_on && last_prune.elapsed() >= Duration::from_secs(30) {
+        if !opts.record_session && !auto_clip_on && last_prune.elapsed() >= Duration::from_secs(30)
+        {
             if let Some(mgr) = auto_clip_mgr
                 && !mgr.is_used()
             {
@@ -911,22 +970,27 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         }
         known_terminals = cur_terms;
 
-        let (mut target_scene, mut reason, audio_on) = if wanted_slot == 2 && scrcpy_exited.load(Ordering::Relaxed) {
-            (SCENE_COMING_SOON, "Mobile connection closed".to_string(), false)
-        } else {
-            let (sc, rsn, aud) = evaluate_scene_policy(&ScenePolicyInput {
-                wanted_slot,
-                selected_window_id: selected_wid,
-                snapshot: Some(&snap),
-                expected_scrcpy_title: &opts.window_title,
-                scrcpy_pid,
-                mode: &opts.mode,
-                hide_on_switch: opts.hide_on_switch,
-                no_preview: opts.no_preview,
-                terminal_trigger_latched: terminal_latched,
-            });
-            (sc, rsn.to_string(), aud)
-        };
+        let (mut target_scene, mut reason, audio_on) =
+            if wanted_slot == 2 && scrcpy_exited.load(Ordering::Relaxed) {
+                (
+                    SCENE_COMING_SOON,
+                    "Mobile connection closed".to_string(),
+                    false,
+                )
+            } else {
+                let (sc, rsn, aud) = evaluate_scene_policy(&ScenePolicyInput {
+                    wanted_slot,
+                    selected_window_id: selected_wid,
+                    snapshot: Some(&snap),
+                    expected_scrcpy_title: &opts.window_title,
+                    scrcpy_pid,
+                    mode: &opts.mode,
+                    hide_on_switch: opts.hide_on_switch,
+                    no_preview: opts.no_preview,
+                    terminal_trigger_latched: terminal_latched,
+                });
+                (sc, rsn.to_string(), aud)
+            };
 
         if target_scene == SCENE_LIVE && cam_enabled && cam_feeder.is_some() {
             target_scene = SCENE_LIVE_CAM;
@@ -937,7 +1001,11 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
         }
 
         if let Some(fd) = feeder {
-            fd.set_target(if target_scene == SCENE_WINDOW { selected_wid } else { None });
+            fd.set_target(if target_scene == SCENE_WINDOW {
+                selected_wid
+            } else {
+                None
+            });
         }
 
         let scene_audio_on = audio_on || opts.keep_audio_on_brb;
@@ -1009,7 +1077,10 @@ pub fn run_privacy_guard_loop(ctx: GuardLoopContext<'_>) {
                 active_scene: i16::from(SCENE_OUTRO),
                 wanted_slot: 1,
                 windows: &[],
-                status_reason: &format!("Auto Outro ({}s) — press 'q' again to skip", opts.outro_sec),
+                status_reason: &format!(
+                    "Auto Outro ({}s) — press 'q' again to skip",
+                    opts.outro_sec
+                ),
                 phase: "OUTRO",
                 toggles: &toggles,
             });
@@ -1087,7 +1158,11 @@ fn make_fifo(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &PreflightResult) -> Result<i32> {
+pub fn run_stream(
+    opts: &StreamOptions,
+    targets: &[StreamTarget],
+    preflight: &PreflightResult,
+) -> Result<i32> {
     let _sig = SignalGuard::install();
 
     if !opts.skip_countdown {
@@ -1185,7 +1260,11 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             let detail = err_buf.trim();
             return Err(TuckError::Validation(format!(
                 "scrcpy exited prematurely ({st}){}",
-                if detail.is_empty() { String::new() } else { format!(": {detail}") }
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
             )));
         }
         if let Some(mut se) = child.stderr.take() {
@@ -1199,11 +1278,13 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     let (key_tx, key_rx) = mpsc::channel::<char>();
     let ff_env = build_ffmpeg_env();
 
+    let aux_fps = opts.fps.min(30);
     let feeder = if let Some(wp) = win_pipe.clone() {
         let tx_lost = key_tx.clone();
-        Some(Arc::new(WindowPipeFeeder::start(
+        Some(Arc::new(WindowPipeFeeder::start_with_fps(
             wp,
             opts.display.clone(),
+            aux_fps,
             ff_env.clone(),
             Arc::clone(&stopping),
             Some(Arc::new(move || {
@@ -1220,8 +1301,7 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             mobile_v_pipe.clone(),
             mobile_a_pipe.clone(),
             bridge_a_pipe.clone(),
-        )
-    {
+        ) {
         let (mw, mh) = mobile_feed_dimensions(opts)?;
         let vaapi_opt = if preflight.encoder == "h264_vaapi" {
             Some(opts.vaapi_device.clone())
@@ -1237,8 +1317,10 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             vaapi_device: vaapi_opt,
             out_w: mw,
             out_h: mh,
+            fps: opts.fps,
             fit_mode: opts.fit_mode.clone(),
             pad_top: opts.fit_mode == "contain" && opts.use_banners,
+            output_nv12: preflight.encoder == "h264_vaapi" || preflight.encoder == "h264_qsv",
             ff_env: ff_env.clone(),
             stopping: Arc::clone(&stopping),
             on_mobile_lost: Some(Arc::new(move || {
@@ -1264,6 +1346,7 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             cap_size: preflight.cam_capture_size.clone(),
             out_w: cw,
             out_h: ch,
+            fps: aux_fps,
             ff_env: ff_env.clone(),
             stopping: Arc::clone(&stopping),
             on_cam_lost: Some(Arc::new(move || {
@@ -1276,7 +1359,10 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
 
     let create_session = opts.record_session || opts.privacy_shield;
     let session_logger = if create_session {
-        let base_dir = opts.clip_dir.clone().unwrap_or_else(default_clip_sessions_dir);
+        let base_dir = opts
+            .clip_dir
+            .clone()
+            .unwrap_or_else(default_clip_sessions_dir);
         let lg = Arc::new(SessionLogger::create(&base_dir, opts, targets)?);
         if opts.record_session {
             println!("[ok] Recording live clip session: {}", lg.dir().display());
@@ -1496,17 +1582,27 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
         thread::spawn(move || {
             let reader = BufReader::new(pipe);
             let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            let mut recent = VecDeque::with_capacity(5);
             for line in reader.lines().map_while(|l| l.ok()) {
                 let clean = redact_secrets(&line, &secret_refs);
-                if !clean.is_empty() && !qr_stderr.load(Ordering::Relaxed)
-                    && let Ok(mut list) = errs_stderr.lock() {
+                if !clean.is_empty() && !qr_stderr.load(Ordering::Relaxed) {
+                    if recent.len() >= 5 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(clean.clone());
+                    if let Ok(mut list) = errs_stderr.lock() {
                         let snippet: String = clean.chars().take(120).collect();
                         if list.len() >= 10 {
                             list.pop_front();
                         }
-                        list.push_back((format!("Encoder notice: {snippet}"), Instant::now() + Duration::from_secs(5)));
+                        list.push_back((
+                            format!("Encoder notice: {snippet}"),
+                            Instant::now() + Duration::from_secs(5),
+                        ));
                     }
+                }
             }
+            recent
         })
     });
 
@@ -1530,8 +1626,8 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
             if let Some(mf) = &mobile_feeder {
                 mf.set_active(false);
             }
-            let pipe_not_ready = opts.mode == "pipe"
-                && video_sock.as_ref().is_some_and(|vs| !vs.exists());
+            let pipe_not_ready =
+                opts.mode == "pipe" && video_sock.as_ref().is_some_and(|vs| !vs.exists());
             if pipe_not_ready {
                 eprintln!("\n[error] Mobile capture (scrcpy) exited before stream initialized.");
                 exit_code = sc_status.code().filter(|c| *c != 0).unwrap_or(1);
@@ -1563,24 +1659,27 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     if let Some(h) = guard_handle {
         let _ = h.join();
     }
-    if let Some(cf) = cam_feeder
-        && let Ok(mut own) = Arc::try_unwrap(cf) {
-            own.stop();
-        }
-    if let Some(fd) = feeder
-        && let Ok(mut own) = Arc::try_unwrap(fd) {
-            own.stop();
-        }
-    if let Some(mf) = mobile_feeder
-        && let Ok(mut own) = Arc::try_unwrap(mf) {
-            own.stop();
-        }
     ff_reaped.store(true, Ordering::Release);
     terminate_child(&mut ff_child, "ffmpeg");
     scrcpy_guard.terminate();
-    if let Some(h) = stderr_handle {
-        let _ = h.join();
+    if let Some(cf) = cam_feeder
+        && let Ok(mut own) = Arc::try_unwrap(cf)
+    {
+        own.stop();
     }
+    if let Some(fd) = feeder
+        && let Ok(mut own) = Arc::try_unwrap(fd)
+    {
+        own.stop();
+    }
+    if let Some(mf) = mobile_feeder
+        && let Ok(mut own) = Arc::try_unwrap(mf)
+    {
+        own.stop();
+    }
+    let recent_ff_errs = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     if let Some(lg) = &session_logger {
         lg.log_stop();
     }
@@ -1598,6 +1697,12 @@ pub fn run_stream(opts: &StreamOptions, targets: &[StreamTarget], preflight: &Pr
     }
     if GLOBAL_IMMEDIATE_STOP.load(Ordering::Relaxed) {
         return Ok(130);
+    }
+    if exit_code != 0 && !recent_ff_errs.is_empty() {
+        eprintln!("\n[error] FFmpeg exited ({exit_code}):");
+        for line in recent_ff_errs {
+            eprintln!("  {line}");
+        }
     }
     Ok(exit_code)
 }
@@ -1660,13 +1765,20 @@ impl CamPosArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "tuckfeed", about = "TuckFeed: lightweight Linux scrcpy & desktop Kick/YouTube streamer with live terminal controls.")]
+#[command(
+    name = "tuckfeed",
+    about = "TuckFeed: lightweight Linux scrcpy & desktop Kick/YouTube streamer with live terminal controls."
+)]
 pub struct CliArgs {
     #[arg(short = 'i', long, help = "Run Kick/YouTube setup wizard")]
     init: bool,
     #[arg(long, hide = true)]
     config: Option<PathBuf>,
-    #[arg(short = 'c', long, help = "Run pre-flight system, device & stream checks")]
+    #[arg(
+        short = 'c',
+        long,
+        help = "Run pre-flight system, device & stream checks"
+    )]
     check: bool,
     #[arg(long, hide = true, value_enum, default_value_t = ModeArg::Pipe)]
     mode: ModeArg,
@@ -1784,9 +1896,13 @@ where
 
 fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
-    io::stdout().flush().map_err(|e| TuckError::Runtime(e.to_string()))?;
+    io::stdout()
+        .flush()
+        .map_err(|e| TuckError::Runtime(e.to_string()))?;
     let mut buf = String::new();
-    io::stdin().read_line(&mut buf).map_err(|e| TuckError::Runtime(e.to_string()))?;
+    io::stdin()
+        .read_line(&mut buf)
+        .map_err(|e| TuckError::Runtime(e.to_string()))?;
     Ok(buf.trim().to_string())
 }
 
@@ -1862,7 +1978,8 @@ fn run_init_wizard() -> Result<i32> {
         }
     }
     if choice == "2" || choice == "3" {
-        let mut srv = prompt_line("YouTube RTMPS server (Enter for rtmps://a.rtmps.youtube.com/live2): ")?;
+        let mut srv =
+            prompt_line("YouTube RTMPS server (Enter for rtmps://a.rtmps.youtube.com/live2): ")?;
         if srv.is_empty() {
             srv = "rtmps://a.rtmps.youtube.com/live2".to_string();
         }
@@ -1873,7 +1990,9 @@ fn run_init_wizard() -> Result<i32> {
         }
     }
     if targets.is_empty() {
-        return Err(TuckError::Validation("Setup aborted: no stream targets configured".into()));
+        return Err(TuckError::Validation(
+            "Setup aborted: no stream targets configured".into(),
+        ));
     }
 
     let svc_path = dir.join("service.json");
@@ -1921,7 +2040,9 @@ fn run_init_wizard() -> Result<i32> {
         if !logo_src.is_empty() {
             let src = Path::new(&logo_src);
             if !src.is_file() {
-                return Err(TuckError::Validation(format!("Logo file not found: {logo_src}")));
+                return Err(TuckError::Validation(format!(
+                    "Logo file not found: {logo_src}"
+                )));
             }
             let bytes = fs::read(src)
                 .map_err(|e| TuckError::Runtime(format!("Failed reading logo: {e}")))?;
@@ -1932,11 +2053,15 @@ fn run_init_wizard() -> Result<i32> {
         if !font_src.is_empty() {
             let src = Path::new(&font_src);
             if !src.is_file() {
-                return Err(TuckError::Validation(format!("Font file not found: {font_src}")));
+                return Err(TuckError::Validation(format!(
+                    "Font file not found: {font_src}"
+                )));
             }
             let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("otf");
             if !ext.eq_ignore_ascii_case("otf") && !ext.eq_ignore_ascii_case("ttf") {
-                return Err(TuckError::Validation("Custom font must be .otf or .ttf".into()));
+                return Err(TuckError::Validation(
+                    "Custom font must be .otf or .ttf".into(),
+                ));
             }
             let bytes = fs::read(src)
                 .map_err(|e| TuckError::Runtime(format!("Failed reading font: {e}")))?;
@@ -1962,22 +2087,33 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         .display
         .unwrap_or_else(|| std::env::var("DISPLAY").unwrap_or_else(|_| ":0.0".into()));
     if !display_regex().is_match(&display) {
-        return Err(TuckError::Validation(format!("Invalid X11 display string: {display}")));
+        return Err(TuckError::Validation(format!(
+            "Invalid X11 display string: {display}"
+        )));
     }
     if !(0.0..=60.0).contains(&args.intro_sec) {
-        return Err(TuckError::Validation("--intro-sec must be between 0 and 60".into()));
+        return Err(TuckError::Validation(
+            "--intro-sec must be between 0 and 60".into(),
+        ));
     }
     if !(0.0..=60.0).contains(&args.outro_sec) {
-        return Err(TuckError::Validation("--outro-sec must be between 0 and 60".into()));
+        return Err(TuckError::Validation(
+            "--outro-sec must be between 0 and 60".into(),
+        ));
     }
     if args.resolution != "auto" && !ALLOWED_RESOLUTIONS.contains(&args.resolution.as_str()) {
-        return Err(TuckError::Validation(format!("Unsupported resolution: {}", args.resolution)));
+        return Err(TuckError::Validation(format!(
+            "Unsupported resolution: {}",
+            args.resolution
+        )));
     }
     if !crate::config::ALLOWED_FPS.contains(&args.fps) {
         return Err(TuckError::Validation("--fps must be 30 or 60".into()));
     }
     if !(5..=120).contains(&args.segment_sec) {
-        return Err(TuckError::Validation("--segment-sec must be between 5 and 120".into()));
+        return Err(TuckError::Validation(
+            "--segment-sec must be between 5 and 120".into(),
+        ));
     }
 
     let mode_s = args.mode.as_str().to_string();
@@ -2002,11 +2138,17 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         bitrate_kbps: resolved_bitrate,
         enable_mic: args.mic,
         enable_cam: args.cam,
-        cam_device: args.cam_device.unwrap_or_else(|| PathBuf::from(DEFAULT_CAM_DEVICE)),
+        cam_device: args
+            .cam_device
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CAM_DEVICE)),
         cam_pos: args.cam_pos.as_str().to_string(),
         v4l2_device: args.v4l2_device,
-        vaapi_device: args.vaapi_device.unwrap_or_else(|| PathBuf::from(DEFAULT_VAAPI_DEVICE)),
-        ca_file: args.ca_file.unwrap_or_else(|| PathBuf::from(DEFAULT_CA_FILE)),
+        vaapi_device: args
+            .vaapi_device
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_VAAPI_DEVICE)),
+        ca_file: args
+            .ca_file
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CA_FILE)),
         display,
         fullscreen: !args.windowed,
         no_scrcpy: args.no_scrcpy,
@@ -2022,7 +2164,9 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         skip_countdown: args.yes,
         privacy_shield: !args.no_privacy_shield && !args.no_scrcpy,
         hide_on_switch: args.hide_on_switch && !args.keep_live,
-        coming_soon_path: args.coming_soon.unwrap_or_else(|| gen_dir.join("coming_soon.png")),
+        coming_soon_path: args
+            .coming_soon
+            .unwrap_or_else(|| gen_dir.join("coming_soon.png")),
         keep_audio_on_brb: args.keep_audio_on_brb,
         window_title: format!("tuckfeed-scrcpy-{}", std::process::id()),
         fit_mode: fit_s.to_string(),
@@ -2039,8 +2183,15 @@ fn run_parsed(args: CliArgs) -> Result<i32> {
         segment_sec: args.segment_sec,
     };
 
-    println!("[ok] Profile: {resolved_res}@{} CBR {}k (fit={})", opts.fps, opts.bitrate_kbps, opts.fit_mode);
-    let targets = load_stream_targets(&opts.config_path, &opts.allow_hosts, opts.allow_insecure_rtmp)?;
+    println!(
+        "[ok] Profile: {resolved_res}@{} CBR {}k (fit={})",
+        opts.fps, opts.bitrate_kbps, opts.fit_mode
+    );
+    let targets = load_stream_targets(
+        &opts.config_path,
+        &opts.allow_hosts,
+        opts.allow_insecure_rtmp,
+    )?;
     let preflight = run_preflight(&opts, &targets)?;
     if args.check {
         println!("[ok] Pre-flight passed; ready to stream.");
@@ -2055,7 +2206,12 @@ mod tests {
     use crate::config::X11WindowSnapshot;
     use std::sync::Condvar;
 
-    fn test_opts(mode: &str, hide_on_switch: bool, intro_sec: f64, outro_sec: f64) -> StreamOptions {
+    fn test_opts(
+        mode: &str,
+        hide_on_switch: bool,
+        intro_sec: f64,
+        outro_sec: f64,
+    ) -> StreamOptions {
         StreamOptions {
             config_path: PathBuf::from("/tmp/s.json"),
             mode: mode.into(),
@@ -2130,7 +2286,11 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while g.len() < count {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                assert!(!rem.is_zero(), "timed out waiting for {count} scene calls; got {:?}", *g);
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for {count} scene calls; got {:?}",
+                    *g
+                );
                 g = self.calls_cv.wait_timeout(g, rem).unwrap().0;
             }
         }
@@ -2140,7 +2300,10 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while g.len() < count {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                assert!(!rem.is_zero(), "timed out waiting for {count} game_audio calls");
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for {count} game_audio calls"
+                );
                 g = self.audio_cv.wait_timeout(g, rem).unwrap().0;
             }
         }
@@ -2150,7 +2313,10 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(3);
             while g.len() < count {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                assert!(!rem.is_zero(), "timed out waiting for {count} mic_audio calls");
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for {count} mic_audio calls"
+                );
                 g = self.mic_cv.wait_timeout(g, rem).unwrap().0;
             }
         }
@@ -2291,7 +2457,10 @@ mod tests {
             libc::close(master);
             libc::close(slave);
         }
-        assert_eq!(*keys.lock().unwrap(), vec!['1', '3', 'c', 'a', 'v', 'x', 'm', 'r', 'q']);
+        assert_eq!(
+            *keys.lock().unwrap(),
+            vec!['1', '3', 'c', 'a', 'v', 'x', 'm', 'r', 'q']
+        );
     }
 
     #[test]
@@ -2312,7 +2481,10 @@ mod tests {
 
         let sess_td = std::env::temp_dir().join(format!(
             "tuckfeed_ui_sess_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let logger = SessionLogger::create(&sess_td, &opts, &[]).unwrap();
 
@@ -2362,7 +2534,17 @@ mod tests {
         logger.log_stop();
 
         let seq: Vec<u8> = ctrl.calls.lock().unwrap().iter().map(|c| c.0).collect();
-        assert_eq!(seq, vec![SCENE_INTRO, SCENE_LIVE, SCENE_COMING_SOON, SCENE_LIVE, SCENE_WINDOW, SCENE_OUTRO]);
+        assert_eq!(
+            seq,
+            vec![
+                SCENE_INTRO,
+                SCENE_LIVE,
+                SCENE_COMING_SOON,
+                SCENE_LIVE,
+                SCENE_WINDOW,
+                SCENE_OUTRO
+            ]
+        );
         let ev_text = fs::read_to_string(logger.dir().join("events.jsonl")).unwrap();
         assert!(ev_text.contains("\"type\":\"stream_start\""));
         assert!(ev_text.contains("\"label\":\"coming_soon\""));
@@ -2480,7 +2662,10 @@ mod tests {
 
         let sess_td = std::env::temp_dir().join(format!(
             "tuckfeed_perm_sess_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let mut opts = test_opts("pipe", false, 0.0, 1.0);
         opts.record_session = true;
@@ -2545,13 +2730,24 @@ mod tests {
         let meta_txt = fs::read_to_string(logger.dir().join("session.json")).unwrap();
         assert!(!meta_txt.contains("sk_secret_should_never_leak"));
         assert!(meta_txt.contains("\"Kick\""));
-        assert_eq!(fs::metadata(logger.dir()).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(
-            fs::metadata(logger.dir().join("session.json")).unwrap().permissions().mode() & 0o777,
+            fs::metadata(logger.dir()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(logger.dir().join("session.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         assert_eq!(
-            fs::metadata(logger.dir().join("events.jsonl")).unwrap().permissions().mode() & 0o777,
+            fs::metadata(logger.dir().join("events.jsonl"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         let _ = fs::remove_dir_all(&sess_td);
@@ -2559,7 +2755,10 @@ mod tests {
 
     #[test]
     fn guard_loop_toggles_cam_audio_and_mic_live() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_toggles_{nanos}"));
         fs::create_dir_all(&td).unwrap();
         let cam_fifo = td.join("cam.yuv");
@@ -2573,6 +2772,7 @@ mod tests {
             cap_size: "640x480".into(),
             out_w: 64,
             out_h: 36,
+            fps: 60,
             ff_env: vec![],
             stopping: Arc::clone(&feeder_stop),
             on_cam_lost: None,
@@ -2649,7 +2849,10 @@ mod tests {
 
     #[test]
     fn auto_clip_manager_preserves_marked_segments_and_wizard_validates_inputs() {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         let td = std::env::temp_dir().join(format!("tuckfeed_mgr_{nanos}"));
         fs::create_dir_all(&td).unwrap();
         for i in 0..4 {
@@ -2668,7 +2871,11 @@ mod tests {
         let _ = fs::remove_dir_all(&td);
 
         assert!(validate_wizard_target("http://bad.com/app", "sk_valid_123456", "Kick").is_err());
-        assert!(validate_wizard_target("rtmps://live.kick.com/app", "bad key spaces", "Kick").is_err());
-        assert!(validate_wizard_target("rtmps://live.kick.com/app", "sk_valid_123456", "Kick").is_ok());
+        assert!(
+            validate_wizard_target("rtmps://live.kick.com/app", "bad key spaces", "Kick").is_err()
+        );
+        assert!(
+            validate_wizard_target("rtmps://live.kick.com/app", "sk_valid_123456", "Kick").is_ok()
+        );
     }
 }
